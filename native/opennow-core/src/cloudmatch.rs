@@ -1797,6 +1797,17 @@ impl CloudMatchService {
         device_id: &str,
         prefer_regional: bool,
     ) -> Result<Url, ServiceError> {
+        resolve_regional_base(client, requested, token, device_id, prefer_regional)
+    }
+}
+
+pub(crate) fn resolve_regional_base(
+    client: &Client,
+    requested: &Url,
+    token: &str,
+    device_id: &str,
+    prefer_regional: bool,
+) -> Result<Url, ServiceError> {
         let Ok(url) = requested.join("v2/serverInfo") else {
             return Ok(requested.clone());
         };
@@ -1819,7 +1830,6 @@ impl CloudMatchService {
                 !prefer_regional || !base.host_str().unwrap_or_default().starts_with("np-")
             })
             .unwrap_or_else(|| requested.clone()))
-    }
 }
 
 fn launch_app_id(params: &Value) -> Result<String, ServiceError> {

@@ -114,11 +114,31 @@ FocusScope {
         return DesktopTokens.textMuted
     }
 
+    function findCatalogGame(titlePattern, fallbackAppId, fallbackTitle) {
+        const lists = [ShellStore.catalogGames || [], ShellStore.storeGames || []]
+        for (let l = 0; l < lists.length; ++l) {
+            const items = lists[l]
+            for (let i = 0; i < items.length; ++i) {
+                const g = items[i]
+                if (!g || !g.title)
+                    continue
+                if (titlePattern.test(String(g.title))) {
+                    const variants = g.variants || []
+                    const v = variants[0] || null
+                    const appId = String((v && (v.id || v.appId)) || g.appId || g.id || "")
+                    if (/^\d+$/.test(appId))
+                        return { appId: appId, title: String(g.title) }
+                }
+            }
+        }
+        return { appId: fallbackAppId, title: fallbackTitle }
+    }
+
     function resolvedQueueGame() {
         if (queuePresetKey === "wuwa")
-            return { appId: "104271811", title: "Wuthering Waves" }
+            return findCatalogGame(/wuthering\s+waves/i, "104271811", "Wuthering Waves")
         if (queuePresetKey === "hsr")
-            return { appId: "103784611", title: "Honkai: Star Rail" }
+            return findCatalogGame(/honkai.*star\s+rail/i, "102241311", "Honkai: Star Rail")
         const g = ShellStore.selectedGame
         if (g) {
             const variants = g.variants || []
@@ -128,7 +148,7 @@ FocusScope {
             if (/^\d+$/.test(appId))
                 return { appId: appId, title: String(g.title || "Selected Game") }
         }
-        return { appId: "104271811", title: "Wuthering Waves" }
+        return findCatalogGame(/honkai.*star\s+rail/i, "102241311", "Honkai: Star Rail")
     }
 
     function activate(index) {

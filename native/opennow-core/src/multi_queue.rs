@@ -115,17 +115,29 @@ impl MultiQueueService {
         } else {
             json!({ "streamingBaseUrl": region.trim() })
         };
-        let base = cloudmatch::requested_streaming_base(&region_param, &allocated_settings, &auth)?;
+        let requested_base =
+            cloudmatch::requested_streaming_base(&region_param, &allocated_settings, &auth)?;
+        let device_id = self.gfn.device_id();
+        let token = cloudmatch::session_token(&auth);
+        let client = self.gfn.cloudmatch_client();
+        let base = if region.trim().is_empty() {
+            cloudmatch::resolve_regional_base(&client, &requested_base, token, device_id, true)?
+        } else {
+            requested_base
+        };
         let region_label = if region.trim().is_empty() {
             base.origin().ascii_serialization()
         } else {
             region.trim().to_owned()
         };
 
-        let device_id = self.gfn.device_id();
-        let token = cloudmatch::session_token(&auth);
         let headers = cloudmatch::cloudmatch_headers(token, device_id)?;
-        let create_params = json!({ "appId": app_id });
+        let create_params = json!({
+            "appId": app_id,
+            "accountLinked": true,
+            "supportsInGameSettingsPersistence": true,
+            "title": game_title
+        });
         let body = cloudmatch::build_create_body(app_id, &create_params, &allocated_settings, device_id);
 
         let mut url = base
@@ -133,7 +145,6 @@ impl MultiQueueService {
             .map_err(|_| ServiceError::invalid("Invalid CloudMatch session URL"))?;
         crate::language::append_session_preferences(&mut url, &allocated_settings);
 
-        let client = self.gfn.cloudmatch_client();
         let response = client
             .post(url)
             .headers(headers)
