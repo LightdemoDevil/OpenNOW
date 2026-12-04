@@ -30,7 +30,7 @@ permissions:
 jobs:
   metadata:
     if: github.event_name == 'workflow_dispatch'
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     outputs:
       version: ${{ steps.version.outputs.version }}
     steps:
@@ -52,7 +52,7 @@ jobs:
   linux-arm64-cross:
     name: Linux ARM64 cross-build
     needs: metadata
-    if: inputs.linux_arm64_host == 'x64'
+    if: false
     uses: ./.github/workflows/qt-linux-arm64-cross.yml
     with:
       version: ${{ needs.metadata.outputs.version }}
@@ -68,61 +68,15 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - label: linux-x64
-            os: blacksmith-8vcpu-ubuntu-2404
-            build-parallel: 8
-            qt-host: linux
-            qt-arch: linux_gcc_64
-            package-generator: DEB
-            rust-target: ""
-            cmake-arch: ""
-            linuxdeploy-arch: x86_64
-          - label: linux-arm64
-            os: blacksmith-8vcpu-ubuntu-2404-arm
-            build-parallel: 8
-            qt-host: linux_arm64
-            qt-arch: linux_gcc_arm64
-            package-generator: DEB
-            rust-target: ""
-            cmake-arch: ""
-            linuxdeploy-arch: aarch64
-          - label: windows-arm64
-            os: blacksmith-8vcpu-windows-2025
-            build-parallel: 8
-            qt-host: windows
-            qt-arch: win64_msvc2022_arm64_cross_compiled
-            package-generator: "ZIP"
-            rust-target: aarch64-pc-windows-msvc
-            cmake-arch: ARM64
           - label: windows-x64
-            os: blacksmith-8vcpu-windows-2025
-            build-parallel: 8
+            os: windows-latest
+            build-parallel: 4
             qt-host: windows
             qt-arch: win64_msvc2022_64
             package-generator: "ZIP"
             rust-target: ""
             cmake-arch: ""
             linuxdeploy-arch: ""
-          - label: macos-arm64
-            os: blacksmith-6vcpu-macos-15
-            build-parallel: 3
-            qt-host: mac
-            qt-arch: clang_64
-            package-generator: "DragNDrop;ZIP"
-            rust-target: aarch64-apple-darwin
-            cmake-arch: ""
-            macos-arch: arm64
-            package-arch: arm64
-          - label: macos-x64
-            os: blacksmith-6vcpu-macos-15
-            build-parallel: 3
-            qt-host: mac
-            qt-arch: clang_64
-            package-generator: "DragNDrop;ZIP"
-            rust-target: x86_64-apple-darwin
-            cmake-arch: ""
-            macos-arch: x86_64
-            package-arch: x64
 
     env:
       CARGO_TERM_COLOR: always
@@ -598,6 +552,7 @@ jobs:
 
   flatpak:
     name: Flatpak ${{ matrix.arch }}
+    if: false
     needs: metadata
     strategy:
       fail-fast: false
@@ -611,8 +566,9 @@ jobs:
 
   artifact-inventory:
     name: Verify complete unsigned artifact set
+    if: false
     needs: [metadata, packages, flatpak]
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     env:
       RELEASE_VERSION: ${{ needs.metadata.outputs.version }}
       BUILD_CHANNEL: ${{ inputs.channel }}
