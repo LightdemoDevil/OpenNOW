@@ -10,6 +10,7 @@ FocusScope {
     objectName: "desktopAccountSwitcher"
     property bool opened: false
     property int currentIndex: 0
+    property string queuePresetKey: "selected"
     readonly property var activeUser: ShellStore.authSession && ShellStore.authSession.user ? ShellStore.authSession.user : null
     readonly property var activeAccount: {
         const accounts = ShellStore.savedAccounts || []
@@ -21,6 +22,7 @@ FocusScope {
     readonly property var others: (ShellStore.savedAccounts || []).filter(account => !ShellStore.isActiveAccount(account))
     readonly property int tileCount: others.length + 1
     readonly property var actions: [
+        { key: "parallel-switch", icon: "desktop-sliders.svg", label: root.currentOther ? (root.isAccountReady(root.currentOther.userId) ? qsTr("Switch (No-Kill) · 🟢 Sẵn sàng!") : qsTr("Switch / Open parallel: %1 (No-Kill)").arg(String(root.currentOther.displayName || root.currentOther.userId || "Account"))) : qsTr("Open new parallel window (No-Kill)") },
         { key: "manage", icon: "desktop-pencil.svg", label: qsTr("Manage accounts") },
         { key: "settings", icon: "desktop-sliders.svg", label: qsTr("Account settings") },
         { key: "sign-out", icon: "desktop-logout.svg", label: qsTr("Sign out of %1").arg(activeName) }
@@ -58,12 +60,76 @@ FocusScope {
         currentIndex = 0
         ShellStore.accountMessage = ""
         ShellStore.refreshSavedAccounts()
+        ShellStore.refreshBackgroundQueue()
         forceActiveFocus()
     }
     Accessible.role: Accessible.Dialog
     Accessible.name: qsTr("Switch account")
 
     function u(value) { return DesktopTokens.px(value) }
+
+    function queueEntry(accountId) {
+        return ShellStore.multiQueueEntryFor(accountId)
+    }
+
+    function isAccountReady(accountId) {
+        const entry = queueEntry(accountId)
+        return Boolean(entry && entry.status === "ready")
+    }
+
+    function isAccountQueuing(accountId) {
+        const entry = queueEntry(accountId)
+        return Boolean(entry && entry.status === "queuing")
+    }
+
+    function queueBadgeText(accountId, compact) {
+        const entry = queueEntry(accountId)
+        if (!entry)
+            return "—"
+        if (entry.status === "ready")
+            return qsTr("🟢 SẴN SÀNG!")
+        if (entry.status === "queuing") {
+            const pos = Number(entry.queuePosition || 0) > 0 ? ("#" + entry.queuePosition) : "..."
+            if (compact)
+                return qsTr("Q %1").arg(pos)
+            const etaSec = Number(entry.estimatedWaitSec || 0)
+            const eta = etaSec > 0 ? (" · ~" + Math.max(1, Math.round(etaSec / 60)) + "m") : ""
+            return qsTr("Xếp hàng %1%2").arg(pos).arg(eta)
+        }
+        if (entry.status === "error")
+            return qsTr("Lỗi")
+        return "—"
+    }
+
+    function queueBadgeColor(accountId) {
+        const entry = queueEntry(accountId)
+        if (!entry)
+            return DesktopTokens.textMuted
+        if (entry.status === "ready")
+            return Theme.lightMode ? "#127A50" : DesktopTokens.mint
+        if (entry.status === "queuing")
+            return "#F59E0B"
+        if (entry.status === "error")
+            return DesktopTokens.danger
+        return DesktopTokens.textMuted
+    }
+
+    function resolvedQueueGame() {
+        if (queuePresetKey === "wuwa")
+            return { appId: "104271811", title: "Wuthering Waves" }
+        if (queuePresetKey === "hsr")
+            return { appId: "103784611", title: "Honkai: Star Rail" }
+        const g = ShellStore.selectedGame
+        if (g) {
+            const variants = g.variants || []
+            const idx = Math.max(0, Number(g.selectedVariantIndex || 0))
+            const v = variants[idx] || variants[0] || null
+            const appId = String((v && (v.id || v.appId)) || g.appId || g.id || "")
+            if (/^\d+$/.test(appId))
+                return { appId: appId, title: String(g.title || "Selected Game") }
+        }
+        return { appId: "104271811", title: "Wuthering Waves" }
+    }
 
     function activate(index) {
         if (index < others.length) {
@@ -77,6 +143,17 @@ FocusScope {
             return
         }
         const action = actions[index - tileCount].key
+        if (action === "parallel-switch") {
+            const targetKey = root.currentOther
+                ? String(root.currentOther.userId || root.currentOther.displayName || "slot2")
+                : "slot_" + String((ShellStore.savedAccounts || []).length + 1)
+            if (root.currentOther && root.isAccountReady(root.currentOther.userId)) {
+                ShellStore.takeReadyBackgroundSession(String(root.currentOther.userId))
+            } else {
+                AppController.launchOrFocusParallelAccount(targetKey)
+            }
+            return
+        }
         if (action === "manage")
             AppController.navigate("accounts")
         else if (action === "settings")
@@ -283,22 +360,37 @@ FocusScope {
                         Repeater {
                             id: switcherTileRepeater
                             model: root.tileCount
-                            DesktopAccountTile {
+                            Column {
                                 required property int index
-                                objectName: index < root.others.length ? "accountSwitcherTile" + index : "accountSwitcherAddTile"
                                 readonly property var tileAccount: index < root.others.length ? root.others[index] : null
                                 width: root.u(76)
-                                account: tileAccount
-                                addTile: tileAccount === null
-                                unit: DesktopTokens.uiScale
-                                tileSize: 64
-                                compact: true
-                                current: index === root.currentIndex && AppController.inputMode !== "pointer"
-                                switching: ShellStore.accountSwitchRequestId !== "" && tileAccount !== null
-                                    && String(tileAccount.userId) === ShellStore.accountSwitchTargetUserId
-                                onClicked: {
-                                    root.currentIndex = index
-                                    root.activate(index)
+                                spacing: root.u(3)
+                                DesktopAccountTile {
+                                    objectName: index < root.others.length ? "accountSwitcherTile" + index : "accountSwitcherAddTile"
+                                    width: parent.width
+                                    account: parent.tileAccount
+                                    addTile: parent.tileAccount === null
+                                    unit: DesktopTokens.uiScale
+                                    tileSize: 64
+                                    compact: true
+                                    current: index === root.currentIndex && AppController.inputMode !== "pointer"
+                                    switching: ShellStore.accountSwitchRequestId !== "" && parent.tileAccount !== null
+                                        && String(parent.tileAccount.userId) === ShellStore.accountSwitchTargetUserId
+                                    onClicked: {
+                                        root.currentIndex = index
+                                        root.activate(index)
+                                    }
+                                }
+                                Text {
+                                    visible: parent.tileAccount !== null
+                                    width: parent.width
+                                    horizontalAlignment: Text.AlignHCenter
+                                    elide: Text.ElideRight
+                                    text: parent.tileAccount ? root.queueBadgeText(parent.tileAccount.userId, true) : ""
+                                    color: parent.tileAccount ? root.queueBadgeColor(parent.tileAccount.userId) : DesktopTokens.textMuted
+                                    font.family: DesktopTokens.monoFont
+                                    font.pixelSize: root.u(9)
+                                    font.weight: Font.Bold
                                 }
                             }
                         }
@@ -307,54 +399,105 @@ FocusScope {
                 Rectangle {
                     visible: root.currentOther !== null
                     width: parent.width
-                    height: root.u(40)
+                    height: queueControlsCol.implicitHeight + root.u(16)
                     radius: root.u(10)
                     color: DesktopTokens.seamSoft
-                    Row {
+                    Column {
+                        id: queueControlsCol
                         x: root.u(12)
-                        anchors.verticalCenter: parent.verticalCenter
-                        width: parent.width - root.u(24) - enterCap.width
+                        y: root.u(8)
+                        width: parent.width - root.u(24)
                         spacing: root.u(8)
-                        Text {
-                            anchors.verticalCenter: parent.verticalCenter
-                            width: Math.min(implicitWidth, root.u(150))
-                            elide: Text.ElideRight
-                            text: String(root.currentOther && root.currentOther.displayName || "")
-                            color: DesktopTokens.text
-                            font.family: DesktopTokens.bodyFont
-                            font.pixelSize: root.u(13)
-                            font.weight: Font.ExtraBold
+                        Row {
+                            width: parent.width
+                            spacing: root.u(8)
+                            Text {
+                                anchors.verticalCenter: parent.verticalCenter
+                                width: Math.min(implicitWidth, root.u(130))
+                                elide: Text.ElideRight
+                                text: String(root.currentOther && root.currentOther.displayName || "")
+                                color: DesktopTokens.text
+                                font.family: DesktopTokens.bodyFont
+                                font.pixelSize: root.u(13)
+                                font.weight: Font.ExtraBold
+                            }
+                            DesktopAccountChip {
+                                anchors.verticalCenter: parent.verticalCenter
+                                unit: DesktopTokens.uiScale * 0.9
+                                tier: String(root.currentOther && root.currentOther.membershipTier || "")
+                            }
+                            Text {
+                                anchors.verticalCenter: parent.verticalCenter
+                                text: root.currentOther ? root.queueBadgeText(root.currentOther.userId, false) : "—"
+                                color: root.currentOther ? root.queueBadgeColor(root.currentOther.userId) : DesktopTokens.textMuted
+                                font.family: DesktopTokens.monoFont
+                                font.pixelSize: root.u(11)
+                                font.weight: Font.Bold
+                            }
                         }
-                        DesktopAccountChip {
-                            anchors.verticalCenter: parent.verticalCenter
-                            unit: DesktopTokens.uiScale * 0.9
-                            tier: String(root.currentOther && root.currentOther.membershipTier || "")
-                        }
-                        DesktopAccountChip {
-                            anchors.verticalCenter: parent.verticalCenter
-                            unit: DesktopTokens.uiScale * 0.9
-                            partnerName: root.currentOther && root.currentOther.alliance ? String(root.currentOther.providerName || "") : ""
-                        }
-                    }
-                    Rectangle {
-                        id: enterCap
-                        visible: enterText.text !== ""
-                        anchors.right: parent.right
-                        anchors.rightMargin: root.u(10)
-                        anchors.verticalCenter: parent.verticalCenter
-                        width: enterText.implicitWidth + root.u(12)
-                        height: root.u(22)
-                        radius: root.u(5)
-                        color: DesktopTokens.raisedStrong
-                        Text {
-                            id: enterText
-                            anchors.centerIn: parent
-                            text: root.currentOther && root.currentOther.needsSignIn ? qsTr("Sign in")
-                                : root.currentOther && root.currentOther.hasPin ? qsTr("PIN") : ""
-                            color: DesktopTokens.text
-                            font.family: DesktopTokens.monoFont
-                            font.pixelSize: root.u(11)
-                            font.weight: Font.DemiBold
+                        Row {
+                            width: parent.width
+                            spacing: root.u(6)
+                            Repeater {
+                                model: [
+                                    { key: "wuwa", label: "WuWa" },
+                                    { key: "hsr", label: "HSR" },
+                                    { key: "selected", label: qsTr("Game đang chọn") }
+                                ]
+                                AbstractButton {
+                                    required property var modelData
+                                    height: root.u(24)
+                                    width: presetLabel.implicitWidth + root.u(14)
+                                    focusPolicy: Qt.NoFocus
+                                    onClicked: root.queuePresetKey = modelData.key
+                                    background: Rectangle {
+                                        radius: root.u(6)
+                                        color: root.queuePresetKey === modelData.key ? DesktopTokens.raisedStrong : "transparent"
+                                        border.width: 1
+                                        border.color: root.queuePresetKey === modelData.key ? DesktopTokens.focus : DesktopTokens.seam
+                                    }
+                                    contentItem: Text {
+                                        id: presetLabel
+                                        anchors.centerIn: parent
+                                        text: modelData.label
+                                        color: DesktopTokens.text
+                                        font.family: DesktopTokens.monoFont
+                                        font.pixelSize: root.u(10)
+                                        font.weight: Font.DemiBold
+                                    }
+                                }
+                            }
+                            Item { width: root.u(4); height: 1 }
+                            AbstractButton {
+                                id: bgQueueBtn
+                                readonly property string targetUid: String(root.currentOther && root.currentOther.userId || "")
+                                readonly property bool activeQueue: root.isAccountQueuing(targetUid) || root.isAccountReady(targetUid)
+                                height: root.u(24)
+                                width: bgQueueLabel.implicitWidth + root.u(16)
+                                focusPolicy: Qt.NoFocus
+                                enabled: targetUid !== ""
+                                onClicked: {
+                                    if (activeQueue) {
+                                        ShellStore.stopBackgroundQueue(targetUid)
+                                    } else {
+                                        const game = root.resolvedQueueGame()
+                                        ShellStore.startBackgroundQueue(targetUid, game.appId, game.title, ShellStore.selectedRegion)
+                                    }
+                                }
+                                background: Rectangle {
+                                    radius: root.u(6)
+                                    color: bgQueueBtn.activeQueue ? "#7F1D1D" : "#065F46"
+                                }
+                                contentItem: Text {
+                                    id: bgQueueLabel
+                                    anchors.centerIn: parent
+                                    text: bgQueueBtn.activeQueue ? qsTr("⏹ Hủy") : qsTr("▶ Xếp hàng nền")
+                                    color: "#FFFFFF"
+                                    font.family: DesktopTokens.bodyFont
+                                    font.pixelSize: root.u(11)
+                                    font.weight: Font.Bold
+                                }
+                            }
                         }
                     }
                 }

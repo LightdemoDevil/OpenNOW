@@ -17,6 +17,7 @@ mod frame_rate;
 mod gfn;
 mod language;
 mod media;
+mod multi_queue;
 mod network;
 mod network_test;
 mod persistent_storage;
@@ -61,6 +62,7 @@ struct AppCore {
     artwork: artwork_cache::ArtworkCache,
     settings: Mutex<SettingsStore>,
     gfn: Arc<GfnService>,
+    multi_queue: multi_queue::MultiQueueService,
     streamer: StreamerService,
     diagnostics: Arc<diagnostics::DiagnosticsService>,
     media: media::MediaService,
@@ -126,6 +128,7 @@ fn run() -> Result<(), String> {
         .map_err(|error| error.to_string())?;
     let reports_api = reports::api_base_from_env();
     let gfn = Arc::new(GfnService::new(data_dir.clone())?);
+    let multi_queue = multi_queue::MultiQueueService::new(Arc::clone(&gfn), output_tx.clone());
     let push = Mutex::new(push_registry::PushRegistry::new(
         Arc::clone(&gfn),
         output_tx.clone(),
@@ -138,6 +141,7 @@ fn run() -> Result<(), String> {
             SettingsStore::load(Some(data_dir.clone())).map_err(|error| error.to_string())?,
         ),
         gfn,
+        multi_queue,
         streamer: StreamerService::new(),
         diagnostics: Arc::new(
             diagnostics::DiagnosticsService::new(&data_dir)
@@ -501,7 +505,7 @@ fn dispatch(
                 ));
             }
             Ok((
-                json!({"protocolVersion":PROTOCOL_VERSION, "coreVersion":version::APPLICATION_VERSION, "capabilities":["settings", "gfn.deviceAuth", "gfn.providers", "gfn.publicCatalog", "catalog.storePages.v1", "catalog.libraryPages.v1", "catalog.metadata.v1", "account.syncObservation.v1", "account.mutations.scoped.v1", "account.pushInvalidation.v1", "catalog.languages.v1", "queue.servers.v1", "auth.accountPicker.v1", "catalog.storeLocal.v2", "session.adReportIdentity.v1", "gfn.accountLibrary", "gfn.regions", "gfn.subscription", "gfn.cloudmatch", "sessionProxy", "session.terminalCleanup.v1", "session.allocationSettlement.v1", "catalogArtworkCache.v1", "nativeStreamer.v7", "nativeStreamer.ownedNvstNegotiation", "nativeStreamer.dynamicSurface", "nativeStreamer.acceptanceEvidence", "liveAcceptance.v1", "osCredentialStore", "electronAccountMigration", "redactedDiagnostics", "mediaLibrary", "githubUpdateDiscovery", "discordRpc", "feedback", "bugReports", "automaticBugReports.v2", "social.capabilitySurface"]}),
+                json!({"protocolVersion":PROTOCOL_VERSION, "coreVersion":version::APPLICATION_VERSION, "capabilities":["settings", "gfn.deviceAuth", "gfn.providers", "gfn.publicCatalog", "catalog.storePages.v1", "catalog.libraryPages.v1", "catalog.metadata.v1", "account.syncObservation.v1", "account.mutations.scoped.v1", "account.pushInvalidation.v1", "catalog.languages.v1", "queue.servers.v1", "auth.accountPicker.v1", "catalog.storeLocal.v2", "session.adReportIdentity.v1", "gfn.accountLibrary", "gfn.regions", "gfn.subscription", "gfn.cloudmatch", "sessionProxy", "session.terminalCleanup.v1", "session.allocationSettlement.v1", "catalogArtworkCache.v1", "nativeStreamer.v7", "nativeStreamer.ownedNvstNegotiation", "nativeStreamer.dynamicSurface", "nativeStreamer.acceptanceEvidence", "liveAcceptance.v1", "osCredentialStore", "electronAccountMigration", "redactedDiagnostics", "mediaLibrary", "githubUpdateDiscovery", "discordRpc", "feedback", "bugReports", "automaticBugReports.v2", "social.capabilitySurface", "multiqueue.v1"]}),
                 None,
             ))
         }
@@ -893,6 +897,32 @@ fn dispatch(
             .report_session_ad(params)
             .map(|value| (value.clone(), Some(("session.changed", value))))
             .map_err(gfn_error),
+        "multiqueue.start" => {
+            let account_id = params["accountId"].as_str().unwrap_or_default();
+            let app_id = params["appId"].as_str().unwrap_or_default();
+            let game_title = params["gameTitle"].as_str().unwrap_or_default();
+            let region = params["region"].as_str().unwrap_or_default();
+            let settings = core.settings.lock().expect("settings poisoned").all();
+            core.multi_queue
+                .start(account_id, app_id, game_title, region, &settings)
+                .map(|value| (value, None))
+                .map_err(gfn_error)
+        }
+        "multiqueue.stop" => {
+            let account_id = params["accountId"].as_str().unwrap_or_default();
+            core.multi_queue
+                .stop(account_id)
+                .map(|value| (value, None))
+                .map_err(gfn_error)
+        }
+        "multiqueue.list" => Ok((core.multi_queue.list(), None)),
+        "multiqueue.ready.take" => {
+            let account_id = params["accountId"].as_str().unwrap_or_default();
+            core.multi_queue
+                .take_ready_session(account_id)
+                .map(|value| (value, None))
+                .map_err(gfn_error)
+        }
         "streamer.detect" => {
             let settings = core.settings.lock().expect("settings poisoned").all();
             core.streamer

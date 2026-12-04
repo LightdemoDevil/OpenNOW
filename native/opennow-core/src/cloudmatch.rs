@@ -1834,7 +1834,7 @@ fn launch_app_id(params: &Value) -> Result<String, ServiceError> {
     Ok(value.to_owned())
 }
 
-fn requested_streaming_base(
+pub(crate) fn requested_streaming_base(
     params: &Value,
     settings: &Value,
     auth: &AuthSession,
@@ -2042,7 +2042,7 @@ fn monitor_request_dpi(params: &Value, settings: &Value) -> i64 {
     ((96.0 * dpr).round() as i64).clamp(96, 288)
 }
 
-fn build_create_body(app_id: &str, params: &Value, settings: &Value, device_id: &str) -> Value {
+pub(crate) fn build_create_body(app_id: &str, params: &Value, settings: &Value, device_id: &str) -> Value {
     let (width, height) = parse_resolution(&setting_string(settings, "resolution", "1920x1080"));
     let fps = crate::frame_rate::request_frame_rate(settings, params, width, height);
     let dpi = monitor_request_dpi(params, settings);
@@ -2670,7 +2670,7 @@ fn negotiated_profile(monitor: &Value, features: &Value) -> Value {
     })
 }
 
-fn cloudmatch_headers(token: &str, device_id: &str) -> Result<HeaderMap, ServiceError> {
+pub(crate) fn cloudmatch_headers(token: &str, device_id: &str) -> Result<HeaderMap, ServiceError> {
     let mut headers = HeaderMap::new();
     let user_agent = bifrost_user_agent();
     insert_header(&mut headers, USER_AGENT, &user_agent)?;
@@ -2707,7 +2707,7 @@ fn insert_header(
     Ok(())
 }
 
-fn read_cloudmatch_response(
+pub(crate) fn read_cloudmatch_response(
     context: &str,
     response: Response,
     allow_not_paused: bool,
@@ -3101,7 +3101,7 @@ fn normalize_ice_servers(session: &Value) -> Vec<Value> {
     servers
 }
 
-fn queue_position(session: &Value) -> Option<i64> {
+pub(crate) fn queue_position(session: &Value) -> Option<i64> {
     [
         &session["seatSetupInfo"]["queuePosition"],
         &session["queuePosition"],
@@ -3127,7 +3127,7 @@ fn first_string(value: &Value) -> Option<String> {
         .filter(|value| !value.trim().is_empty())
 }
 
-fn value_i64(value: &Value) -> Option<i64> {
+pub(crate) fn value_i64(value: &Value) -> Option<i64> {
     value
         .as_i64()
         .or_else(|| value.as_u64().and_then(|value| i64::try_from(value).ok()))
@@ -3164,7 +3164,7 @@ fn cancelled_allocation() -> ServiceError {
     }
 }
 
-fn delete_session(client: &Client, url: Url, headers: HeaderMap) -> Result<(), ServiceError> {
+pub(crate) fn delete_session(client: &Client, url: Url, headers: HeaderMap) -> Result<(), ServiceError> {
     let response = client
         .delete(url)
         .headers(headers)
@@ -3364,7 +3364,7 @@ fn probe_network_test_path(
     )
 }
 
-fn session_token(auth: &AuthSession) -> &str {
+pub(crate) fn session_token(auth: &AuthSession) -> &str {
     auth.tokens
         .id_token
         .as_deref()

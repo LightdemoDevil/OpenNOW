@@ -170,7 +170,10 @@ void SingleInstance::readConnection(QLocalSocket *socket)
 
 QString SingleInstance::serverName()
 {
-    const auto scope = QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation).toUtf8();
+    const QString envDataDir = qEnvironmentVariable("OPENNOW_DATA_DIR").trimmed();
+    const QByteArray scope = !envDataDir.isEmpty()
+        ? QDir::cleanPath(envDataDir).toUtf8()
+        : QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation).toUtf8();
     const auto digest = QCryptographicHash::hash(scope, QCryptographicHash::Sha256).toHex().first(16);
     return u"opennow-%1"_s.arg(QString::fromLatin1(digest));
 }

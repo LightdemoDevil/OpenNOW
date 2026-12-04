@@ -7,6 +7,7 @@
 #include <QRect>
 #include <QString>
 #include <QStringList>
+#include <QHash>
 #include <QVector>
 #include <QWindow>
 
@@ -72,6 +73,9 @@ public:
     Q_INVOKABLE void quitApplication();
     Q_INVOKABLE void restartApplication();
     Q_INVOKABLE bool handleArguments(const QStringList &arguments);
+    Q_INVOKABLE bool launchOrFocusParallelAccount(const QString &accountKey);
+    Q_INVOKABLE bool isParallelAccountRunning(const QString &accountKey) const;
+    Q_INVOKABLE bool closeParallelAccount(const QString &accountKey);
 
     void setOverlayTransitionGuard(std::function<bool(bool)> guard);
 
@@ -116,4 +120,5 @@ private:
     std::function<bool()> m_screenshotCapture;
     QString m_screenshotTitle;
     bool m_screenshotPending = false;
+    mutable QHash<QString, qint64> m_parallelPids;
 };

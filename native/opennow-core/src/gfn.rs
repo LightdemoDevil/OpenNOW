@@ -383,7 +383,7 @@ impl ServiceError {
         }
     }
 
-    fn invalid(message: impl Into<String>) -> Self {
+    pub(crate) fn invalid(message: impl Into<String>) -> Self {
         Self {
             code: "invalid_params",
             message: message.into(),
@@ -2942,7 +2942,52 @@ impl GfnService {
         self.store_refreshed_session(updated)
     }
 
+    pub(crate) fn cloudmatch_client(&self) -> Client {
+        self.client.clone()
+    }
+
+    /// Load and refresh credentials for a specific saved account without changing
+    /// the currently active streaming account in `self.state`.
+    pub(crate) fn account_auth_for_queue(&self, account_id: &str) -> Result<AuthSession, ServiceError> {
+        let active_match = {
+            let state = self.state.lock().expect("GFN state poisoned");
+            state
+                .session
+                .as_ref()
+                .filter(|session| session.user.user_id == account_id)
+                .cloned()
+        };
+        let is_active = active_match.is_some();
+        let session = match active_match {
+            Some(session) => session,
+            None => self
+                .vault
+                .load(account_id)
+                .map_err(|message| ServiceError {
+                    code: "credential_store_error",
+                    message,
+                })?
+                .ok_or_else(|| ServiceError {
+                    code: "account_not_found",
+                    message: format!("Account '{account_id}' is not signed in"),
+                })?,
+        };
+        if session.tokens.expiry(TokenPurpose::ServiceId) <= now_ms() + TOKEN_REFRESH_WINDOW_MS {
+            self.refresh_session_with(&session, is_active)
+        } else {
+            Ok(session)
+        }
+    }
+
     fn refresh_session(&self, session: &AuthSession) -> Result<AuthSession, ServiceError> {
+        self.refresh_session_with(session, true)
+    }
+
+    fn refresh_session_with(
+        &self,
+        session: &AuthSession,
+        update_active_state: bool,
+    ) -> Result<AuthSession, ServiceError> {
         let mut errors = Vec::new();
         if let Some(client_token) = session.tokens.client_token.as_deref().filter(|_| {
             session
@@ -2960,7 +3005,7 @@ impl GfnService {
                 ("sub", session.user.user_id.as_str()),
             ];
             match self.token_refresh_request(&form, "Client-token refresh failed") {
-                Ok(payload) => return self.finish_token_refresh(session, &payload),
+                Ok(payload) => return self.complete_token_refresh(session, &payload, update_active_state),
                 Err(error) => errors.push(error),
             }
         }
@@ -2971,7 +3016,7 @@ impl GfnService {
                 ("client_id", session.tokens.auth_client_id.as_str()),
             ];
             match self.token_refresh_request(&form, "Refresh-token exchange failed") {
-                Ok(payload) => return self.finish_token_refresh(session, &payload),
+                Ok(payload) => return self.complete_token_refresh(session, &payload, update_active_state),
                 Err(error) => errors.push(error),
             }
         }
@@ -3029,7 +3074,29 @@ impl GfnService {
         bounded_auth_response(response)
     }
 
-    fn finish_token_refresh(
+    fn complete_token_refresh(
+        &self,
+        session: &AuthSession,
+        payload: &Value,
+        update_active_state: bool,
+    ) -> Result<AuthSession, ServiceError> {
+        let updated = self.build_refreshed_session(session, payload)?;
+        if update_active_state {
+            self.store_refreshed_session(updated)
+        } else {
+            let persist = {
+                let state = self.state.lock().expect("GFN state poisoned");
+                state.persistence_intent == PersistenceIntent::SecureStore
+                    && self.device_identity_error.is_none()
+            };
+            if persist && let Err(error) = self.vault.save(&updated) {
+                eprintln!("auth: background refreshed session persistence failed: {error}");
+            }
+            Ok(updated)
+        }
+    }
+
+    fn build_refreshed_session(
         &self,
         session: &AuthSession,
         payload: &Value,
@@ -3079,7 +3146,7 @@ impl GfnService {
                 message: "Refreshed token belongs to a different account".to_owned(),
             });
         }
-        self.store_refreshed_session(AuthSession {
+        Ok(AuthSession {
             provider: session.provider.clone(),
             tokens,
             user,

@@ -328,6 +328,10 @@ QtObject {
     property alias regionPingPending: accountServicesOwner.regionPingPending
     readonly property bool regionPingBusy: accountServicesOwner.regionPingBusy
     property var savedAccounts: []
+    property var multiQueueItems: []
+    property string multiQueueRequestId: ""
+    property string multiQueueTakeRequestId: ""
+    property string multiQueueError: ""
     property alias gameAccounts: accountServicesOwner.gameAccounts
     readonly property alias actionableGameAccounts: accountServicesOwner.actionableGameAccounts
     property alias gameAccountsState: accountServicesOwner.gameAccountsState
@@ -1034,6 +1038,7 @@ QtObject {
         providersRequestId = CoreClient.request("auth.providers.list", {}, 25000)
         authSessionRequestId = CoreClient.request("auth.session.get", {})
         refreshSavedAccounts()
+        refreshBackgroundQueue()
         coreSessionRestoreId = activeSession && activeSession.ownerScope
             ? String(activeSession.sessionId || "") : ""
         if (coreSessionRestoreId !== "") {
@@ -1506,6 +1511,7 @@ QtObject {
 
     function refreshAccountServices() {
         refreshSavedAccounts()
+        refreshBackgroundQueue()
         if (!ready || !signedIn)
             return
         if (subscriptionRequestId === "")
@@ -1781,6 +1787,54 @@ QtObject {
             accountMessage = ""
             accountRemoveRequestId = CoreClient.request("auth.accounts.remove", { userId: userId })
         }
+    }
+
+    function multiQueueEntryFor(accountId) {
+        const key = String(accountId || "")
+        if (!key) return null
+        const items = multiQueueItems || []
+        for (let i = 0; i < items.length; ++i) {
+            if (String(items[i].accountId || "") === key)
+                return items[i]
+        }
+        return null
+    }
+
+    function refreshBackgroundQueue() {
+        if (!ready)
+            return
+        multiQueueRequestId = CoreClient.request("multiqueue.list", {}, 10000)
+    }
+
+    function startBackgroundQueue(accountId, appId, gameTitle, region) {
+        if (!ready)
+            return
+        multiQueueError = ""
+        accountMessage = ""
+        multiQueueRequestId = CoreClient.request("multiqueue.start", {
+            accountId: String(accountId || ""),
+            appId: String(appId || ""),
+            gameTitle: String(gameTitle || ""),
+            region: String(region || root.selectedRegion || "")
+        }, 30000)
+    }
+
+    function stopBackgroundQueue(accountId) {
+        if (!ready)
+            return
+        multiQueueError = ""
+        multiQueueRequestId = CoreClient.request("multiqueue.stop", {
+            accountId: String(accountId || "")
+        }, 15000)
+    }
+
+    function takeReadyBackgroundSession(accountId) {
+        if (!ready)
+            return
+        multiQueueError = ""
+        multiQueueTakeRequestId = CoreClient.request("multiqueue.ready.take", {
+            accountId: String(accountId || "")
+        }, 15000)
     }
 
     function openPin(mode, account) {
@@ -4248,6 +4302,27 @@ QtObject {
                 root.showSavedAccountSelection()
                 root.syncDiscordPresence()
                 root.refreshStreamerDetection()
+            } else if (requestId === root.multiQueueRequestId) {
+                root.multiQueueRequestId = ""
+                root.multiQueueItems = result.items || []
+                root.multiQueueError = ""
+            } else if (requestId === root.multiQueueTakeRequestId) {
+                root.multiQueueTakeRequestId = ""
+                if (result && result.sessionId) {
+                    const sameActiveUser = root.authSession && root.authSession.user
+                        && String(root.authSession.user.userId) === String(result.accountId || "")
+                    if (!root.activeSession && sameActiveUser && root.sessionClaimRequestId === "") {
+                        root.sessionClaimIsRecovery = false
+                        root.sessionClaimRequestId = CoreClient.request("session.claim", {
+                            sessionId: String(result.sessionId),
+                            streamingBaseUrl: String(result.region || ""),
+                            appId: String(result.appId || "0"),
+                            recoveryMode: true
+                        }, 35000)
+                    } else {
+                        AppController.launchOrFocusParallelAccount(String(result.accountId || ""))
+                    }
+                }
             } else if (requestId === root.consoleSurfaceRequestId) {
                 settingsOwner.acceptConsoleSurface(result)
             } else if (requestId === root.providersRequestId) {
@@ -4594,6 +4669,14 @@ QtObject {
                 if (!wasForceNewAfterStop && !root.pendingAccountSwitch && Boolean(root.settings.showSessionReport)
                         && root.lastSessionReport)
                     AppController.showOverlay("session-report")
+            } else if (requestId === root.multiQueueRequestId) {
+                root.multiQueueRequestId = ""
+                root.multiQueueError = message
+                root.accountMessage = message
+            } else if (requestId === root.multiQueueTakeRequestId) {
+                root.multiQueueTakeRequestId = ""
+                root.multiQueueError = message
+                root.accountMessage = message
             } else if (requestId === root.streamerPrepareRequestId) {
                 root.streamerPrepareRequestId = ""
                 if (!root.ready || !root.activeSession
@@ -4831,6 +4914,14 @@ QtObject {
                     root.accountMessage = message
                 }
                 root.showSessionStopFailure()
+            } else if (requestId === root.multiQueueRequestId) {
+                root.multiQueueRequestId = ""
+                root.multiQueueError = message
+                root.accountMessage = message
+            } else if (requestId === root.multiQueueTakeRequestId) {
+                root.multiQueueTakeRequestId = ""
+                root.multiQueueError = message
+                root.accountMessage = message
             } else if (requestId === root.streamerPrepareRequestId) {
                 root.streamerPrepareRequestId = ""
                 root.acceptStreamerSnapshot({ status: "error", message: message, errorCode: code })
@@ -4869,6 +4960,12 @@ QtObject {
                     root.finishRemoteSession(payload.termination)
                 else
                     root.acceptStreamingSession(payload.session || null)
+            } else if (name === "multiqueue.changed") {
+                root.multiQueueItems = payload.items || []
+            } else if (name === "multiqueue.ready") {
+                root.accessibilityMessage = qsTr("%1 is ready to play (%2)!")
+                    .arg(String(payload.displayName || payload.accountId || ""))
+                    .arg(String(payload.gameTitle || ""))
             } else if (name === "account.push.changed")
                 root.acceptPushInvalidation(payload)
             else if (name === "streamer.changed")

@@ -214,6 +214,16 @@ FocusScope {
         onActivated: root.accountSwitcherOpen ? root.accountSwitcherOpen = false : root.openAccountSwitcher()
     }
 
+    Shortcut {
+        objectName: "accountSwitcherAltShortcut"
+        sequence: "Ctrl+Alt+O"
+        context: Qt.WindowShortcut
+        autoRepeat: false
+        enabled: root.accountSwitcherAllowed && ShellStore.signedIn && root.visible
+            && root.route !== "settings-shortcuts"
+        onActivated: root.accountSwitcherOpen ? root.accountSwitcherOpen = false : root.openAccountSwitcher()
+    }
+
     DesktopAccountSwitcher {
         anchors.fill: parent
         z: 60

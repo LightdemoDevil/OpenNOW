@@ -24,7 +24,17 @@
 #include <QStandardPaths>
 #include <QUrl>
 #include <QUrlQuery>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QProcess>
+#include <QProcessEnvironment>
 #include <QWindow>
+#ifdef Q_OS_WIN
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 #include <utility>
 
@@ -709,4 +719,187 @@ const QStringList &AppController::overlays()
         u"guide-shortcuts"_s,
     };
     return value;
+}
+
+
+namespace {
+
+QString sanitizeParallelAccountKey(const QString &raw)
+{
+    QString out;
+    out.reserve(raw.size());
+    for (const QChar ch : raw.trimmed()) {
+        if (ch.isLetterOrNumber() || ch == u'_' || ch == u'-')
+            out.append(ch.toLower());
+        else if (ch == u' ' || ch == u'.' || ch == u'@')
+            out.append(u'_');
+    }
+    if (out.isEmpty())
+        out = u"slot"_s;
+    return out.left(48);
+}
+
+QString parallelAccountDataDir(const QString &sanitizedKey)
+{
+    const QString envBase = qEnvironmentVariable("OPENNOW_DATA_DIR").trimmed();
+    QString base = !envBase.isEmpty()
+        ? QDir::cleanPath(envBase)
+        : QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
+    if (base.isEmpty())
+        base = QDir::homePath() + u"/.opennow"_s;
+    return QDir(base).filePath(u"parallel-accounts/"_s + sanitizedKey);
+}
+
+void ensureParallelSettings(const QString &dataDir)
+{
+    QDir().mkpath(dataDir);
+    const QString settingsPath = QDir(dataDir).filePath(u"settings.json"_s);
+    QJsonObject obj;
+    QFile readFile(settingsPath);
+    if (readFile.open(QIODevice::ReadOnly)) {
+        const auto doc = QJsonDocument::fromJson(readFile.readAll());
+        if (doc.isObject())
+            obj = doc.object();
+        readFile.close();
+    }
+    if (!obj.contains(u"muteWhenOutOfFocus"_s))
+        obj.insert(u"muteWhenOutOfFocus"_s, true);
+    if (!obj.contains(u"startAsLastUsedAccount"_s))
+        obj.insert(u"startAsLastUsedAccount"_s, true);
+    if (!obj.contains(u"sessionCounterEnabled"_s))
+        obj.insert(u"sessionCounterEnabled"_s, true);
+    if (!obj.contains(u"showAntiAfkIndicator"_s))
+        obj.insert(u"showAntiAfkIndicator"_s, true);
+
+    QSaveFile saveFile(settingsPath);
+    if (saveFile.open(QIODevice::WriteOnly)) {
+        saveFile.write(QJsonDocument(obj).toJson(QJsonDocument::Indented));
+        saveFile.commit();
+    }
+}
+
+#ifdef Q_OS_WIN
+struct PidWindowSearch {
+    DWORD pid = 0;
+    HWND hwnd = nullptr;
+};
+
+BOOL CALLBACK enumWindowsByPidProc(HWND hwnd, LPARAM lParam)
+{
+    auto *ctx = reinterpret_cast<PidWindowSearch *>(lParam);
+    if (!ctx || !IsWindowVisible(hwnd))
+        return TRUE;
+    DWORD winPid = 0;
+    GetWindowThreadProcessId(hwnd, &winPid);
+    if (winPid == ctx->pid && GetWindow(hwnd, GW_OWNER) == nullptr) {
+        ctx->hwnd = hwnd;
+        return FALSE;
+    }
+    return TRUE;
+}
+
+bool isWindowsPidAlive(qint64 pid)
+{
+    if (pid <= 0)
+        return false;
+    HANDLE handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, static_cast<DWORD>(pid));
+    if (!handle)
+        return false;
+    DWORD exitCode = 0;
+    const bool alive = GetExitCodeProcess(handle, &exitCode) && exitCode == STILL_ACTIVE;
+    CloseHandle(handle);
+    return alive;
+}
+
+bool focusWindowsPid(qint64 pid)
+{
+    if (pid <= 0)
+        return false;
+    PidWindowSearch ctx;
+    ctx.pid = static_cast<DWORD>(pid);
+    EnumWindows(enumWindowsByPidProc, reinterpret_cast<LPARAM>(&ctx));
+    if (!ctx.hwnd)
+        return false;
+    if (IsIconic(ctx.hwnd))
+        ShowWindow(ctx.hwnd, SW_RESTORE);
+    else
+        ShowWindow(ctx.hwnd, SW_SHOW);
+    AllowSetForegroundWindow(ASFW_ANY);
+    SetForegroundWindow(ctx.hwnd);
+    BringWindowToTop(ctx.hwnd);
+    return true;
+}
+
+bool terminateWindowsPid(qint64 pid)
+{
+    if (pid <= 0)
+        return false;
+    HANDLE handle = OpenProcess(PROCESS_TERMINATE, FALSE, static_cast<DWORD>(pid));
+    if (!handle)
+        return false;
+    const bool ok = TerminateProcess(handle, 0) != 0;
+    CloseHandle(handle);
+    return ok;
+}
+#endif
+
+} // namespace
+
+bool AppController::isParallelAccountRunning(const QString &accountKey) const
+{
+    const QString key = sanitizeParallelAccountKey(accountKey);
+    const qint64 pid = m_parallelPids.value(key, 0);
+    if (pid <= 0)
+        return false;
+#ifdef Q_OS_WIN
+    if (!isWindowsPidAlive(pid)) {
+        m_parallelPids.remove(key);
+        return false;
+    }
+    return true;
+#else
+    return true;
+#endif
+}
+
+bool AppController::launchOrFocusParallelAccount(const QString &accountKey)
+{
+    const QString key = sanitizeParallelAccountKey(accountKey);
+    if (isParallelAccountRunning(key)) {
+#ifdef Q_OS_WIN
+        return focusWindowsPid(m_parallelPids.value(key, 0));
+#else
+        return true;
+#endif
+    }
+
+    const QString dataDir = parallelAccountDataDir(key);
+    ensureParallelSettings(dataDir);
+
+    QProcess process;
+    process.setProgram(QCoreApplication::applicationFilePath());
+    process.setArguments({});
+    process.setWorkingDirectory(QCoreApplication::applicationDirPath());
+    QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+    env.insert(u"OPENNOW_DATA_DIR"_s, dataDir);
+    process.setProcessEnvironment(env);
+
+    qint64 pid = 0;
+    if (!process.startDetached(&pid) || pid <= 0)
+        return false;
+    m_parallelPids.insert(key, pid);
+    return true;
+}
+
+bool AppController::closeParallelAccount(const QString &accountKey)
+{
+    const QString key = sanitizeParallelAccountKey(accountKey);
+    const qint64 pid = m_parallelPids.take(key);
+    if (pid <= 0)
+        return false;
+#ifdef Q_OS_WIN
+    return terminateWindowsPid(pid);
+#else
+    return false;
+#endif
 }
