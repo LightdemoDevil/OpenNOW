@@ -45,6 +45,15 @@ Column {
                 onValueChangedByUser: value => controlsRoot.settingsScreen.setSetting("macPointerLockEnabled", value)
             }
         }
+        DesktopSettingsRow {
+            width: parent.width; paperStyle: true; glyph: "mouse"; title: qsTr("Free mouse in windowed mode")
+            description: qsTr("Release pointer lock in windowed mode so the cursor moves freely outside the window. Press the Pointer Lock shortcut (F8) at any time to lock or unlock.")
+            DesktopSettingsToggle {
+                objectName: "freeMouseInWindowedToggle"
+                checked: controlsRoot.settingsScreen.boolSetting("freeMouseInWindowed", true)
+                onValueChangedByUser: value => controlsRoot.settingsScreen.setSetting("freeMouseInWindowed", value)
+            }
+        }
         DesktopSettingsChoice {
             objectName: "keyboardLayoutChoice"
             width: parent.width; title: qsTr("Keyboard layout"); glyph: "keyboard"

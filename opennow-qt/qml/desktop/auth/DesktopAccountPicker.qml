@@ -33,6 +33,151 @@ FocusScope {
     property string pinEntry: ""
     property var confirmTarget: null
     property string confirmKind: ""
+    property string queuePresetKey: "selected"
+
+    function queueEntry(accountId) {
+        return ShellStore.multiQueueEntryFor(accountId)
+    }
+
+    function isAccountReady(accountId) {
+        const entry = queueEntry(accountId)
+        return Boolean(entry && entry.status === "ready")
+    }
+
+    function isAccountQueuing(accountId) {
+        const entry = queueEntry(accountId)
+        return Boolean(entry && entry.status === "queuing")
+    }
+
+    function queueBadgeText(accountId) {
+        const entry = queueEntry(accountId)
+        if (!entry) return ""
+        if (entry.status === "ready") return qsTr("🟢 SẴN SÀNG!")
+        if (entry.status === "queuing") {
+            const pos = Number(entry.queuePosition || 0) > 0 ? ("#" + entry.queuePosition) : "..."
+            return qsTr("Q %1").arg(pos)
+        }
+        if (entry.status === "error") return qsTr("Lỗi")
+        return ""
+    }
+
+    function queueBadgeColor(accountId) {
+        const entry = queueEntry(accountId)
+        if (!entry) return DesktopTokens.textMuted
+        if (entry.status === "ready") return Theme.lightMode ? "#127A50" : DesktopTokens.mint
+        if (entry.status === "queuing") return "#F59E0B"
+        if (entry.status === "error") return DesktopTokens.danger
+        return DesktopTokens.textMuted
+    }
+
+    function findCatalogGame(titlePattern, fallbackAppId, fallbackTitle) {
+        const lists = [ShellStore.catalogGames || [], ShellStore.storeGames || []]
+        for (let l = 0; l < lists.length; ++l) {
+            const items = lists[l]
+            for (let i = 0; i < items.length; ++i) {
+                const g = items[i]
+                if (!g || !g.title) continue
+                if (titlePattern.test(String(g.title))) {
+                    const variants = g.variants || []
+                    const v = variants[0] || null
+                    const appId = String((v && (v.id || v.appId)) || g.appId || g.id || "")
+                    if (/^\d+$/.test(appId))
+                        return { appId: appId, title: String(g.title) }
+                }
+            }
+        }
+        return { appId: fallbackAppId, title: fallbackTitle }
+    }
+
+    function resolvedQueueGame() {
+        if (queuePresetKey === "wuwa")
+            return findCatalogGame(/wuthering\s+waves/i, "104271811", "Wuthering Waves")
+        if (queuePresetKey === "hsr")
+            return findCatalogGame(/honkai.*star\s+rail/i, "102241311", "Honkai: Star Rail")
+        if (queuePresetKey === "genshin")
+            return findCatalogGame(/genshin\s+impact/i, "101285811", "Genshin Impact")
+        if (queuePresetKey === "zzz")
+            return findCatalogGame(/zenless\s+zone\s+zero/i, "104917411", "Zenless Zone Zero")
+        const g = ShellStore.selectedGame
+        if (g) {
+            const variants = g.variants || []
+            const idx = Math.max(0, Number(g.selectedVariantIndex || 0))
+            const v = variants[idx] || variants[0] || null
+            const appId = String((v && (v.id || v.appId)) || g.appId || g.id || "")
+            if (/^\d+$/.test(appId))
+                return { appId: appId, title: String(g.title || "Selected Game") }
+        }
+        return findCatalogGame(/honkai.*star\s+rail/i, "102241311", "Honkai: Star Rail")
+    }
+
+    function activeQueueCount() {
+        let count = 0
+        for (let i = 0; i < accounts.length; ++i) {
+            const acc = accounts[i]
+            if (!acc || !acc.userId) continue
+            const uid = String(acc.userId)
+            if (isAccountQueuing(uid) || isAccountReady(uid))
+                count++
+        }
+        return count
+    }
+
+    function batchStartAllQueues() {
+        const game = resolvedQueueGame()
+        let activeCount = activeQueueCount()
+        for (let i = 0; i < accounts.length && activeCount < 10; ++i) {
+            const acc = accounts[i]
+            if (!acc || !acc.userId || ShellStore.isActiveAccount(acc) || acc.needsSignIn)
+                continue
+            const uid = String(acc.userId)
+            if (isAccountQueuing(uid) || isAccountReady(uid))
+                continue
+            ShellStore.startBackgroundQueue(uid, game.appId, game.title, ShellStore.selectedRegion)
+            activeCount++
+        }
+    }
+
+    function batchStopAllQueues() {
+        for (let i = 0; i < accounts.length; ++i) {
+            const acc = accounts[i]
+            if (!acc || !acc.userId) continue
+            const uid = String(acc.userId)
+            if (isAccountQueuing(uid) || isAccountReady(uid))
+                ShellStore.stopBackgroundQueue(uid)
+        }
+    }
+
+    function launchOrTakeAccount(account) {
+        if (!account || !account.userId || account.needsSignIn) return
+        const uid = String(account.userId)
+        if (isAccountReady(uid)) {
+            ShellStore.takeReadyBackgroundSession(uid)
+        } else if (isAccountQueuing(uid)) {
+            AppController.launchOrFocusParallelAccount(uid)
+        } else {
+            const game = resolvedQueueGame()
+            AppController.launchOrFocusParallelAccountWithSession(
+                uid, "", "", game.appId, game.title, ShellStore.multiQueueAutoHold)
+        }
+    }
+
+    function launchDirectParallelAccount(account) {
+        if (!account || !account.userId || account.needsSignIn) return
+        const uid = String(account.userId)
+        if (isAccountReady(uid)) {
+            ShellStore.takeReadyBackgroundSession(uid)
+            return
+        }
+        if (isAccountQueuing(uid))
+            ShellStore.stopBackgroundQueue(uid)
+        const game = resolvedQueueGame()
+        AppController.launchOrFocusParallelAccountWithSession(
+            uid, "", "", game.appId, game.title, ShellStore.multiQueueAutoHold)
+    }
+
+    function launchOrTakeCurrentAccount() {
+        launchOrTakeAccount(currentAccount)
+    }
 
     function u(value) { return Math.round(value * root.unit) }
 
@@ -133,7 +278,10 @@ FocusScope {
     }
 
     focus: true
-    Component.onCompleted: currentIndex = initialIndex()
+    Component.onCompleted: {
+        currentIndex = initialIndex()
+        ShellStore.refreshBackgroundQueue()
+    }
     onItemCountChanged: currentIndex = Math.max(0, Math.min(currentIndex, itemCount - 1))
     Connections {
         target: ShellStore
@@ -464,33 +612,112 @@ FocusScope {
                     Repeater {
                         id: tileRepeater
                         model: root.itemCount
-                        DesktopAccountTile {
+                        Item {
+                            id: tileWrapper
                             required property int index
-                            objectName: index < root.accounts.length ? "accountTile" + index : "accountAddTile"
                             readonly property var tileAccount: index < root.accounts.length ? root.accounts[index] : null
                             width: root.cellWidth
-                            account: tileAccount
-                            addTile: tileAccount === null
-                            unit: root.unit
-                            tileSize: root.tileSize
-                            compact: root.compact
-                            current: index === root.currentIndex
-                            manageMode: root.manageMode
-                            lastUsed: ShellStore.isActiveAccount(tileAccount)
-                            liveTier: ShellStore.isActiveAccount(tileAccount) ? root.activeTier : ""
-                            pointerHints: !root.consoleMode
-                            switching: root.switching && tileAccount !== null
-                                && String(tileAccount.userId) === root.switchingUserId
-                            dimmed: root.switching && !switching || root.manageMode && addTile
-                            enabled: !(root.manageMode && addTile)
-                            onClicked: {
-                                root.forceActiveFocus()
-                                root.activate(index)
+                            height: tile.height
+
+                            DesktopAccountTile {
+                                id: tile
+                                objectName: tileWrapper.index < root.accounts.length ? "accountTile" + tileWrapper.index : "accountAddTile"
+                                width: parent.width
+                                account: tileWrapper.tileAccount
+                                addTile: tileWrapper.tileAccount === null
+                                unit: root.unit
+                                tileSize: root.tileSize
+                                compact: root.compact
+                                current: tileWrapper.index === root.currentIndex
+                                manageMode: root.manageMode
+                                lastUsed: ShellStore.isActiveAccount(tileWrapper.tileAccount)
+                                liveTier: ShellStore.isActiveAccount(tileWrapper.tileAccount) ? root.activeTier : ""
+                                pointerHints: !root.consoleMode
+                                switching: root.switching && tileWrapper.tileAccount !== null
+                                    && String(tileWrapper.tileAccount.userId) === root.switchingUserId
+                                dimmed: root.switching && !switching || root.manageMode && addTile
+                                enabled: !(root.manageMode && addTile)
+                                onClicked: {
+                                    root.forceActiveFocus()
+                                    root.activate(tileWrapper.index)
+                                }
+                                onRemoveRequested: {
+                                    root.forceActiveFocus()
+                                    root.currentIndex = tileWrapper.index
+                                    root.askToRemove(tileWrapper.tileAccount)
+                                }
                             }
-                            onRemoveRequested: {
-                                root.forceActiveFocus()
-                                root.currentIndex = index
-                                root.askToRemove(tileAccount)
+
+                            AbstractButton {
+                                id: tileParallelBtn
+                                objectName: "accountTileParallelButton" + tileWrapper.index
+                                visible: !root.consoleMode && !root.manageMode
+                                    && tileWrapper.tileAccount !== null
+                                    && !ShellStore.isActiveAccount(tileWrapper.tileAccount)
+                                    && !tileWrapper.tileAccount.needsSignIn
+                                anchors.left: parent.left
+                                anchors.leftMargin: root.u(8)
+                                anchors.top: parent.top
+                                anchors.topMargin: root.u(8)
+                                width: root.u(28)
+                                height: root.u(24)
+                                z: 2
+                                focusPolicy: Qt.NoFocus
+                                hoverEnabled: true
+                                enabled: !root.switching
+                                ToolTip.visible: hovered
+                                ToolTip.text: tileWrapper.tileAccount && root.isAccountReady(tileWrapper.tileAccount.userId)
+                                    ? qsTr("Vào game ngay (nhận slot sẵn sàng)")
+                                    : qsTr("Mở song song ngay")
+                                onClicked: {
+                                    root.forceActiveFocus()
+                                    root.currentIndex = tileWrapper.index
+                                    root.launchOrTakeAccount(tileWrapper.tileAccount)
+                                }
+                                background: Rectangle {
+                                    radius: root.u(7)
+                                    color: tileParallelBtn.hovered ? DesktopTokens.raisedStrong : DesktopTokens.raised
+                                    border.width: 1
+                                    border.color: tileParallelBtn.hovered ? DesktopTokens.focus : DesktopTokens.seam
+                                }
+                                contentItem: Text {
+                                    anchors.centerIn: parent
+                                    text: tileWrapper.tileAccount && root.isAccountReady(tileWrapper.tileAccount.userId) ? "🟢" : "⚡"
+                                    font.pixelSize: root.u(12)
+                                }
+                            }
+
+                            Rectangle {
+                                id: tileQueueBadge
+                                objectName: "accountTileQueueBadge" + tileWrapper.index
+                                readonly property string badgeText: tileWrapper.tileAccount
+                                    ? root.queueBadgeText(tileWrapper.tileAccount.userId) : ""
+                                readonly property color badgeColor: tileWrapper.tileAccount
+                                    ? root.queueBadgeColor(tileWrapper.tileAccount.userId) : DesktopTokens.textMuted
+                                visible: !root.manageMode && tileWrapper.tileAccount !== null && badgeText !== ""
+                                anchors.right: parent.right
+                                anchors.rightMargin: root.u(8)
+                                anchors.top: parent.top
+                                anchors.topMargin: root.u(8)
+                                width: Math.min(parent.width - root.u(44), tileQueueBadgeLabel.implicitWidth + root.u(12))
+                                height: root.u(22)
+                                radius: root.u(7)
+                                z: 2
+                                color: DesktopTokens.raisedStrong
+                                border.width: 1
+                                border.color: badgeColor
+                                Text {
+                                    id: tileQueueBadgeLabel
+                                    anchors.centerIn: parent
+                                    width: parent.width - root.u(8)
+                                    horizontalAlignment: Text.AlignHCenter
+                                    elide: Text.ElideRight
+                                    text: tileQueueBadge.badgeText
+                                    color: tileQueueBadge.badgeColor
+                                    font.family: DesktopTokens.monoFont
+                                    font.pixelSize: root.u(10)
+                                    font.weight: Font.Bold
+                                }
                             }
                         }
                     }
@@ -606,6 +833,89 @@ FocusScope {
                 visible: !root.consoleMode
                 anchors.horizontalCenter: parent.horizontalCenter
                 spacing: root.u(18)
+                Rectangle {
+                    objectName: "multiAccountManagerBar"
+                    visible: !root.consoleMode && !root.manageMode && root.accounts.length >= 2
+                    anchors.horizontalCenter: parent.horizontalCenter
+                    width: Math.max(root.u(200), Math.min(root.width - root.u(48), mamFlow.implicitWidth + root.u(28)))
+                    height: mamFlow.implicitHeight + root.u(16)
+                    radius: root.u(12)
+                    color: DesktopTokens.seamSoft
+                    border.width: 1
+                    border.color: DesktopTokens.seam
+                    Flow {
+                        id: mamFlow
+                        x: root.u(14)
+                        y: root.u(8)
+                        width: Math.max(root.u(172), root.width - root.u(76))
+                        spacing: root.u(8)
+                        Repeater {
+                            model: [
+                                { key: "wuwa", label: "WuWa" },
+                                { key: "hsr", label: "HSR" },
+                                { key: "genshin", label: "Genshin" },
+                                { key: "zzz", label: "ZZZ" },
+                                { key: "selected", label: qsTr("Game đang chọn") }
+                            ]
+                            AbstractButton {
+                                id: presetBtn
+                                required property var modelData
+                                height: root.u(30)
+                                width: mamPresetLbl.implicitWidth + root.u(14)
+                                focusPolicy: Qt.NoFocus
+                                onClicked: root.queuePresetKey = modelData.key
+                                background: Rectangle {
+                                    radius: root.u(7)
+                                    color: root.queuePresetKey === presetBtn.modelData.key ? DesktopTokens.raisedStrong : "transparent"
+                                    border.width: 1
+                                    border.color: root.queuePresetKey === presetBtn.modelData.key ? DesktopTokens.focus : DesktopTokens.seam
+                                }
+                                contentItem: Text {
+                                    id: mamPresetLbl
+                                    anchors.centerIn: parent
+                                    text: presetBtn.modelData.label
+                                    color: DesktopTokens.text
+                                    font.family: DesktopTokens.monoFont
+                                    font.pixelSize: root.u(11)
+                                    font.weight: Font.DemiBold
+                                }
+                            }
+                        }
+                        PickerButton {
+                            objectName: "mamBatchQueueAllButton"
+                            implicitHeight: root.u(30)
+                            text: qsTr("▶ Queue tất cả")
+                            enabled: !root.switching
+                            onClicked: root.batchStartAllQueues()
+                        }
+                        PickerButton {
+                            objectName: "mamBatchStopAllButton"
+                            implicitHeight: root.u(30)
+                            danger: true
+                            text: qsTr("⏹ Dừng tất cả")
+                            enabled: !root.switching
+                            onClicked: root.batchStopAllQueues()
+                        }
+                        PickerButton {
+                            objectName: "mamParallelLaunchButton"
+                            implicitHeight: root.u(30)
+                            visible: root.currentAccount !== null
+                                && !ShellStore.isActiveAccount(root.currentAccount)
+                                && !root.currentAccount.needsSignIn
+                            text: root.currentAccount && root.isAccountReady(root.currentAccount.userId)
+                                ? qsTr("🟢 Vào ngay (%1)").arg(root.nameOf(root.currentAccount))
+                                : qsTr("⚡ Mở chạy luôn (%1)").arg(root.nameOf(root.currentAccount))
+                            enabled: !root.switching
+                            onClicked: root.launchDirectParallelAccount(root.currentAccount)
+                        }
+                        PickerButton {
+                            objectName: "mamAutoHoldButton"
+                            implicitHeight: root.u(30)
+                            text: ShellStore.multiQueueAutoHold ? qsTr("🛡 Tự giữ phiên: BẬT") : qsTr("🛡 Tự giữ phiên: TẮT")
+                            onClicked: ShellStore.multiQueueAutoHold = !ShellStore.multiQueueAutoHold
+                        }
+                    }
+                }
                 Row {
                     anchors.horizontalCenter: parent.horizontalCenter
                     spacing: root.u(10)

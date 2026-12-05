@@ -338,7 +338,11 @@ QtObject {
     property var multiQueueAutoClaimedSessions: ({})
     property var pendingAutoClaim: null
     property string pendingAutoAntiAfkSessionId: ""
+    property bool pendingDirectLaunchAutoAntiAfk: false
     property bool sessionClaimIsAutoHold: false
+    function armDirectLaunchAutoAntiAfk() {
+        pendingDirectLaunchAutoAntiAfk = true
+    }
     property alias gameAccounts: accountServicesOwner.gameAccounts
     readonly property alias actionableGameAccounts: accountServicesOwner.actionableGameAccounts
     property alias gameAccountsState: accountServicesOwner.gameAccountsState
@@ -429,8 +433,10 @@ QtObject {
     property string sessionReportDropId: ""
     property var streamDropCounts: ({})
     onActiveSessionChanged: {
-        if (!activeSession)
+        if (!activeSession) {
             antiAfkEnabled = false
+            pendingDirectLaunchAutoAntiAfk = false
+        }
         if (!activeSession && pendingAccountSwitch)
             Qt.callLater(continuePendingAccountSwitch)
         const sessionId = String(activeSession && activeSession.sessionId || "")
@@ -579,13 +585,22 @@ QtObject {
                 root.directLookupRequestId = ""
                 const requested = root.pendingDirectLaunch
                 if (!requested || !root.matchesAuthScope(result.scope) || !result.game) return
-                const index = (result.game.variants || []).findIndex(variant => String(variant.id) === requested.appId)
+                const variants = result.game.variants || []
+                let index = variants.findIndex(variant => String(variant.id) === requested.appId)
+                if (index < 0)
+                    index = variants.findIndex(variant => String(variant.appId || "") === requested.appId)
+                if (index < 0 && String(result.game.id || "") === requested.appId && variants.length > 0)
+                    index = 0
                 if (index < 0) {
                     root.lastError = qsTr("The exact requested store version was not returned.")
                     root.pendingDirectLaunch = null
                     return
                 }
                 root.selectedGame = Object.assign({}, result.game, {selectedVariantIndex:index})
+                if (!root.ready || root.streamBusy || root.remoteSessionDiscoveryRequestId !== "" || root.onboardingReplaying) {
+                    root.pendingDirectLaunch = Object.assign({}, requested, {resolved: true})
+                    return
+                }
                 root.pendingDirectLaunch = null
                 root.launchSelectedGame(true)
                 return
@@ -900,6 +915,18 @@ QtObject {
         || remoteSessionsRequestId !== "" || sessionClaimRequestId !== "" || launchInspectRequestId !== ""
         || queueSelector.opened || queueLaunchWaitingForSubscription
         || settingsOwner.settingWrites.webrtcCompatibilityMode !== undefined
+    onStreamBusyChanged: {
+        if (!streamBusy) {
+            Qt.callLater(resolveDirectLaunch)
+            Qt.callLater(resolvePendingAutoClaim)
+        }
+    }
+    onReadyChanged: {
+        if (ready) {
+            Qt.callLater(resolveDirectLaunch)
+            Qt.callLater(resolvePendingAutoClaim)
+        }
+    }
 
     signal fullscreenToggleRequested()
     signal pointerLockToggleRequested()
@@ -1858,6 +1885,7 @@ QtObject {
     function resolvePendingAutoClaim() {
         if (!pendingAutoClaim || !pendingAutoClaim.sessionId || !ready || !signedIn
                 || activeSession || sessionClaimRequestId !== ""
+                || remoteSessionDiscoveryRequestId !== ""
                 || Object.keys(settings).length === 0 || onboardingRequired || onboardingSaving)
             return
         const req = pendingAutoClaim
@@ -2008,6 +2036,17 @@ QtObject {
         if (Object.keys(settings).length === 0 || onboardingRequired
                 || onboardingSaving || onboardingReplaying || onboardingError !== "")
             return
+        if (!ready || streamBusy || remoteSessionDiscoveryRequestId !== "")
+            return
+        if (pendingDirectLaunch.resolved && selectedGame) {
+            if (!signedIn) {
+                if (!authRestorePending) AppController.navigate("sign-in")
+                return
+            }
+            pendingDirectLaunch = null
+            launchSelectedGame(true)
+            return
+        }
         if (/^[0-9]+$/.test(pendingDirectLaunch.appId)) {
             if (!signedIn) {
                 if (!authRestorePending) AppController.navigate("sign-in")
@@ -2719,9 +2758,11 @@ QtObject {
         if (status === "streaming") {
             if (!wasStreaming && streamRecordingAttempt)
                 streamRecordingAttempt = Object.assign({}, streamRecordingAttempt, {awaitingMedia: false})
-            if (root.pendingAutoAntiAfkSessionId !== "" && root.activeSession
-                    && String(root.activeSession.sessionId || "") === root.pendingAutoAntiAfkSessionId) {
+            if ((root.pendingDirectLaunchAutoAntiAfk
+                    || (root.pendingAutoAntiAfkSessionId !== "" && root.activeSession
+                        && String(root.activeSession.sessionId || "") === root.pendingAutoAntiAfkSessionId))) {
                 root.pendingAutoAntiAfkSessionId = ""
+                root.pendingDirectLaunchAutoAntiAfk = false
                 if (!root.antiAfkEnabled) {
                     root.antiAfkEnabled = true
                     root.streamControlMessage = qsTr("Anti-AFK on (Tự giữ phiên)")
@@ -2733,6 +2774,7 @@ QtObject {
         }
         if (status !== "error" && status !== "stopped")
             return
+        root.pendingDirectLaunchAutoAntiAfk = false
 
         streamInputStateKnown = false
         streamReplayEnabled = false
@@ -4698,6 +4740,8 @@ QtObject {
             } else if (requestId === root.remoteSessionDiscoveryRequestId) {
                 root.remoteSessionDiscoveryRequestId = ""
                 root.remoteSessions = result.sessions || []
+                Qt.callLater(root.resolveDirectLaunch)
+                Qt.callLater(root.resolvePendingAutoClaim)
             } else if (requestId === root.remoteSessionsRequestId) {
                 root.remoteSessionsRequestId = ""
                 root.inspectRemoteSessions(result)
@@ -4849,6 +4893,8 @@ QtObject {
             if (requestId === root.remoteSessionDiscoveryRequestId) {
                 root.remoteSessionDiscoveryRequestId = ""
                 root.remoteSessions = []
+                Qt.callLater(root.resolveDirectLaunch)
+                Qt.callLater(root.resolvePendingAutoClaim)
                 return
             }
             if (code !== "cancelled") root.lastError = message

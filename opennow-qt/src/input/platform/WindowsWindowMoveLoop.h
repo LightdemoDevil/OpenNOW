@@ -24,6 +24,7 @@ public:
                           std::unique_ptr<NativeOperations> operations = {});
     ~WindowsWindowMoveLoop() override;
     void setWindow(QWindow *window);
+    void setAspectRatioProvider(std::function<double()> provider);
     qintptr dispatch(quint32 message, quintptr wParam, qintptr lParam);
 
 protected:
@@ -37,4 +38,5 @@ private:
     std::shared_ptr<NativeOperations> m_operations;
     std::function<bool()> m_enabled;
     std::function<void(bool)> m_activeChanged;
+    std::function<double()> m_aspectRatioProvider;
 };

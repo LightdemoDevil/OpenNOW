@@ -11,8 +11,23 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use url::Url;
 
 pub const MAX_BACKGROUND_QUEUES: usize = 10;
-const POLL_INTERVAL: Duration = Duration::from_secs(4);
+const POLL_INTERVAL_FAST_MS: u64 = 4_000;
+const POLL_INTERVAL_MEDIUM_MS: u64 = 8_000;
+const POLL_INTERVAL_SLOW_MS: u64 = 15_000;
 const POLL_LOOP_TICK: Duration = Duration::from_millis(500);
+
+fn adaptive_poll_interval_ms(account_id: &str, queue_position: Option<i64>) -> u64 {
+    let base = match queue_position {
+        Some(pos) if pos > 50 => POLL_INTERVAL_SLOW_MS,
+        Some(pos) if pos > 10 => POLL_INTERVAL_MEDIUM_MS,
+        _ => POLL_INTERVAL_FAST_MS,
+    };
+    let stagger = account_id
+        .bytes()
+        .fold(0u64, |acc, b| acc.wrapping_mul(31).wrapping_add(b as u64))
+        % 1_500;
+    base + stagger
+}
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -256,27 +271,42 @@ impl MultiQueueService {
         if account_id.is_empty() {
             return Err(ServiceError::invalid("accountId is required"));
         }
-        let slots = self.slots.lock().expect("MultiQueue slots poisoned");
-        let slot = slots.get(account_id).ok_or_else(|| ServiceError {
-            code: "not_found",
-            message: format!("No background queue entry for account '{account_id}'"),
-        })?;
-        if slot.entry.status != "ready" {
-            return Err(ServiceError {
-                code: "not_ready",
-                message: format!(
-                    "Background queue for '{}' is not ready (status: {})",
-                    slot.entry.display_name, slot.entry.status
-                ),
-            });
-        }
+        let (claimed, snapshot) = {
+            let mut slots = self.slots.lock().expect("MultiQueue slots poisoned");
+            match slots.get(account_id) {
+                None => {
+                    return Err(ServiceError {
+                        code: "not_found",
+                        message: format!("No background queue entry for account '{account_id}'"),
+                    });
+                }
+                Some(slot) if slot.entry.status != "ready" => {
+                    return Err(ServiceError {
+                        code: "not_ready",
+                        message: format!(
+                            "Background queue for '{}' is not ready (status: {})",
+                            slot.entry.display_name, slot.entry.status
+                        ),
+                    });
+                }
+                Some(_) => {}
+            }
+            let slot = slots.remove(account_id).expect("verified ready slot exists");
+            let snapshot = snapshot_from_slots(&slots);
+            (slot.entry, snapshot)
+        };
+        let _ = self.output_tx.send(json!({
+            "type": "event",
+            "name": "multiqueue.changed",
+            "payload": snapshot
+        }));
         Ok(json!({
-            "accountId": slot.entry.account_id,
-            "displayName": slot.entry.display_name,
-            "sessionId": slot.entry.session_id,
-            "region": slot.entry.region,
-            "appId": slot.entry.game_id,
-            "gameTitle": slot.entry.game_title,
+            "accountId": claimed.account_id,
+            "displayName": claimed.display_name,
+            "sessionId": claimed.session_id,
+            "region": claimed.region,
+            "appId": claimed.game_id,
+            "gameTitle": claimed.game_title,
         }))
     }
 
@@ -381,7 +411,6 @@ fn poll_loop(
     running: Arc<AtomicBool>,
 ) {
     let client = gfn.cloudmatch_client();
-    let poll_interval_ms = POLL_INTERVAL.as_millis() as u64;
     while running.load(Ordering::Acquire) {
         let now = now_ms();
         let due: Vec<(String, String, String)> = {
@@ -389,8 +418,12 @@ fn poll_loop(
             guard
                 .values()
                 .filter(|slot| {
+                    let interval_ms = adaptive_poll_interval_ms(
+                        &slot.entry.account_id,
+                        slot.entry.queue_position,
+                    );
                     slot.entry.status == "queuing"
-                        && now.saturating_sub(slot.last_poll_ms) >= poll_interval_ms
+                        && now.saturating_sub(slot.last_poll_ms) >= interval_ms
                 })
                 .map(|slot| {
                     (
@@ -821,5 +854,25 @@ mod tests {
         assert_eq!(ready_entry.status, "ready");
         assert_eq!(ready_entry.session_id, "sess_fg_1");
         assert_eq!(ready_entry.queue_position, None);
+    }
+
+    #[test]
+    fn adaptive_poll_interval_scales_by_queue_position_and_staggers() {
+        for pos in [None, Some(1), Some(10)] {
+            let interval = adaptive_poll_interval_ms("acc_alpha", pos);
+            assert!((4_000..=5_499).contains(&interval));
+        }
+        for pos in [Some(11), Some(50)] {
+            let interval = adaptive_poll_interval_ms("acc_alpha", pos);
+            assert!((8_000..=9_499).contains(&interval));
+        }
+        for pos in [Some(51), Some(200)] {
+            let interval = adaptive_poll_interval_ms("acc_alpha", pos);
+            assert!((15_000..=16_499).contains(&interval));
+        }
+        assert_eq!(
+            adaptive_poll_interval_ms("acc_alpha", Some(25)),
+            adaptive_poll_interval_ms("acc_alpha", Some(25))
+        );
     }
 }

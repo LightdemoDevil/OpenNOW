@@ -634,6 +634,8 @@ bool AppController::handleArguments(const QStringList &arguments)
     }
     bool handled = false;
     if (!appId.isEmpty() || !title.isEmpty()) {
+        if (autoAntiAfk)
+            emit directLaunchAutoAntiAfkRequested();
         emit directLaunchRequested(appId, title);
         handled = true;
     }
@@ -1028,6 +1030,8 @@ bool AppController::launchOrFocusParallelAccountWithSession(const QString &accou
         args << (u"--launch-app-id="_s + trimmedAppId);
         if (!trimmedTitle.isEmpty())
             args << (u"--launch-title="_s + trimmedTitle);
+        if (autoAntiAfk)
+            args << u"--auto-anti-afk"_s;
     }
 
     QProcess process;

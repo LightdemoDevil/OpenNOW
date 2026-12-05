@@ -145,6 +145,7 @@ FocusScope {
         shortcutBindings: ShellStore.streamShortcutBindings()
         clipboardPaste: ShellStore.settings.clipboardPaste === true
         macPointerLockEnabled: ShellStore.settings.macPointerLockEnabled !== false
+        freeMouseInWindowed: ShellStore.settings.freeMouseInWindowed !== false
         onMacPointerLockEnabledChanged: {
             if (Qt.platform.os === "osx" && macPointerLockEnabled !== (ShellStore.settings.macPointerLockEnabled !== false))
                 ShellStore.setSetting("macPointerLockEnabled", macPointerLockEnabled)

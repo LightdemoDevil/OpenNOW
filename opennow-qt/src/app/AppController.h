@@ -107,6 +107,7 @@ signals:
     void applicationExitCommitted();
     void restartRequested();
     void directLaunchRequested(const QString &appId, const QString &title);
+    void directLaunchAutoAntiAfkRequested();
     void autoClaimRequested(const QString &sessionId, const QString &region,
                             const QString &appId, const QString &gameTitle,
                             bool autoAntiAfk);

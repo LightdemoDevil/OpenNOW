@@ -52,6 +52,11 @@ StreamVideoItem::StreamVideoItem(std::unique_ptr<MacPointerCapture> pointerCaptu
     m_windowsWindowMoveLoop = std::make_unique<WindowsWindowMoveLoop>(
         [this] { return isVisible() && s_nativeRuntime && s_nativeRuntime->running(); },
         [this](bool active) { setNativeWindowMoveLoop(active); });
+    m_windowsWindowMoveLoop->setAspectRatioProvider([this]() -> double {
+        if (m_videoSize.width() > 0 && m_videoSize.height() > 0)
+            return double(m_videoSize.width()) / double(m_videoSize.height());
+        return 16.0 / 9.0;
+    });
     setFlag(ItemHasContents, true);
     setActiveFocusOnTab(true);
     setAcceptedMouseButtons(Qt::AllButtons);

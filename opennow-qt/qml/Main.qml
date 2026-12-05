@@ -15,8 +15,8 @@ ApplicationWindow {
     }
     width: 1600
     height: 900
-    minimumWidth: 960
-    minimumHeight: 540
+    minimumWidth: window.activeRoute === "stream" ? 320 : 960
+    minimumHeight: window.activeRoute === "stream" ? 180 : 540
     visible: true
     visibility: ApplicationWindow.Windowed
     color: "black"
@@ -909,6 +909,9 @@ ApplicationWindow {
                     Qt.callLater(() => window.restorePassiveStreamInput())
                 else if (AppController.overlay === "" && routeLoader.item)
                     Qt.callLater(() => routeLoader.item.forceActiveFocus())
+            }
+            function onDirectLaunchAutoAntiAfkRequested() {
+                ShellStore.armDirectLaunchAutoAntiAfk()
             }
             function onDirectLaunchRequested(appId, title) {
                 window.startupLaunchConsidered = true

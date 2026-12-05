@@ -724,7 +724,7 @@ void StreamVideoItem::mousePressEvent(QMouseEvent *event)
             // a click (notably after a fullscreen viewport change).
             m_pressedMouseButtons.insert(button);
             if (!m_rawInputActive) {
-                if (!m_relativeMouse) submitAbsoluteMouse(event->position());
+                if (!(m_relativeMouse && shouldLockPointer())) submitAbsoluteMouse(event->position());
                 s_nativeRuntime->submitMouseButton(button, true);
             }
         }
@@ -740,7 +740,7 @@ void StreamVideoItem::mouseReleaseEvent(QMouseEvent *event)
     const auto button = mouseButton(event->button());
     if (button != 0 && (m_captureActive || m_pressedMouseButtons.contains(button))) {
         if (m_pressedMouseButtons.remove(button) && !m_rawInputActive) {
-            if (!m_relativeMouse) submitAbsoluteMouse(event->position());
+            if (!(m_relativeMouse && shouldLockPointer())) submitAbsoluteMouse(event->position());
             s_nativeRuntime->submitMouseButton(button, false);
         }
         if (m_pressedMouseButtons.isEmpty() && m_pendingRelativeMouse) {
@@ -760,7 +760,7 @@ void StreamVideoItem::mouseMoveEvent(QMouseEvent *event)
         event->ignore();
         return;
     }
-    if (m_relativeMouse) {
+    if (m_relativeMouse && shouldLockPointer()) {
         if (!m_rawInputActive && !WaylandPointerCapture::isWayland()
                 && !m_usesMacPointerCapture) {
             const auto delta = event->position() - m_lastMousePosition;
@@ -782,7 +782,7 @@ void StreamVideoItem::mouseMoveEvent(QMouseEvent *event)
 
 void StreamVideoItem::hoverEnterEvent(QHoverEvent *event)
 {
-    if (!m_captureActive || m_relativeMouse) {
+    if (!m_captureActive || (m_relativeMouse && shouldLockPointer())) {
         event->ignore();
         return;
     }
@@ -796,7 +796,7 @@ void StreamVideoItem::hoverEnterEvent(QHoverEvent *event)
 
 void StreamVideoItem::hoverMoveEvent(QHoverEvent *event)
 {
-    if (!m_captureActive || m_relativeMouse) {
+    if (!m_captureActive || (m_relativeMouse && shouldLockPointer())) {
         event->ignore();
         return;
     }
@@ -815,7 +815,7 @@ void StreamVideoItem::wheelEvent(QWheelEvent *event)
         return;
     }
     if (!m_rawInputActive) {
-        if (!m_relativeMouse) submitAbsoluteMouse(event->position());
+        if (!(m_relativeMouse && shouldLockPointer())) submitAbsoluteMouse(event->position());
         const auto delta = event->pixelDelta().isNull() ? event->angleDelta()
                                                         : event->pixelDelta();
         s_nativeRuntime->submitMouseWheel(
@@ -830,6 +830,7 @@ void StreamVideoItem::itemChange(ItemChange change, const ItemChangeData &data)
     QQuickItem::itemChange(change, data);
     if (change == ItemVisibleHasChanged && !isVisible()) {
         m_manualRelativeMouse.reset();
+        m_lastWindowFullscreen.reset();
         resetRemoteCursor();
     }
     if (change == ItemVisibleHasChanged || change == ItemSceneChange)
@@ -937,11 +938,12 @@ QPoint StreamVideoItem::mapRemoteCursorPosition(const QPoint &normalizedPosition
 void StreamVideoItem::resynchronizeInput()
 {
     syncCaptureState();
-    if (m_captureActive && m_relativeMouse && !m_rawInputActive
+    const bool effectiveRelative = m_relativeMouse && shouldLockPointer();
+    if (m_captureActive && effectiveRelative && !m_rawInputActive
             && !WaylandPointerCapture::isWayland() && !m_usesMacPointerCapture) {
         const auto anchor = mapToGlobal(QPointF(width() / 2.0, height() / 2.0)).toPoint();
         QCursor::setPos(anchor);
-    } else if (m_captureActive && !m_relativeMouse) {
+    } else if (m_captureActive && !effectiveRelative) {
         // Fullscreen changes the absolute viewport dimensions without requiring
         // the physical cursor to move. Re-publish the current point immediately.
         submitAbsoluteMouse(mapFromGlobal(QCursor::pos()));
@@ -974,30 +976,53 @@ void StreamVideoItem::setNativeWindowMoveLoop(bool active)
 
 void StreamVideoItem::syncCaptureState()
 {
+    if (window()) {
+        const auto visibility = window()->visibility();
+        if (visibility != QWindow::Hidden && visibility != QWindow::Minimized) {
+            const bool fullscreen = visibility == QWindow::FullScreen;
+            if (m_lastWindowFullscreen.has_value() && *m_lastWindowFullscreen != fullscreen) {
+                m_manualRelativeMouse.reset();
+                if (m_pressedMouseButtons.isEmpty()) {
+                    const bool autoRelative = m_usesMacPointerCapture
+                        ? macRelativeMouseForRemoteCursor()
+                        : (m_remoteCursorKnown
+                            ? !m_remoteCursorVisible
+                            : (s_nativeRuntime && s_nativeRuntime->defaultRelativeMouse()));
+                    if (m_relativeMouse != autoRelative) {
+                        m_relativeMouse = autoRelative;
+                        emit relativeMouseChanged();
+                    }
+                }
+            }
+            m_lastWindowFullscreen = fullscreen;
+        }
+    }
     auto desired = m_inputEnabled && !m_nativeWindowMoveLoop && isVisible() && hasActiveFocus()
         && window() && window()->isActive() && s_nativeRuntime && s_nativeRuntime->running()
         && s_nativeRuntime->inputAllowed();
+    const bool lockPointer = shouldLockPointer();
+    const bool effectiveRelative = m_relativeMouse && lockPointer;
     if (m_captureActive && (!desired || (WaylandPointerCapture::isWayland()
-            && m_relativeMouse && !m_waylandPointer->locked())
-            || (m_usesMacPointerCapture && m_relativeMouse && !m_macPointer->locked())))
+            && effectiveRelative && !m_waylandPointer->locked())
+            || (m_usesMacPointerCapture && effectiveRelative && !m_macPointer->locked())))
         releaseInput();
     if (WaylandPointerCapture::isWayland()) {
         const auto viewport = aspectFitRect(m_videoSize, QSize(qRound(width()), qRound(height())));
         auto region = mapRectToScene(QRectF(viewport)).toAlignedRect();
         if (window()) region.translate(window()->frameMargins().left(), window()->frameMargins().top());
-        m_waylandPointer->setCapture(window(), desired && m_relativeMouse, region);
-        if (m_relativeMouse) desired = desired && m_waylandPointer->locked();
+        m_waylandPointer->setCapture(window(), desired && effectiveRelative, region);
+        if (effectiveRelative) desired = desired && m_waylandPointer->locked();
     }
     if (m_usesMacPointerCapture) {
         const auto viewport = aspectFitRect(m_videoSize, QSize(qRound(width()), qRound(height())));
-        m_macPointer->setCapture(window(), desired && m_relativeMouse,
+        m_macPointer->setCapture(window(), desired && effectiveRelative,
                                  mapRectToScene(QRectF(viewport)).toAlignedRect());
-        if (m_relativeMouse) desired = desired && m_macPointer->locked();
+        if (effectiveRelative) desired = desired && m_macPointer->locked();
     }
     bool rawInput = false;
     if (s_nativeRuntime && s_nativeRuntime->running()) {
         s_nativeRuntime->setCaptureActive(
-            desired, m_relativeMouse,
+            desired, effectiveRelative,
             window() && !WaylandPointerCapture::isWayland()
 #if defined(Q_OS_LINUX)
                 && QGuiApplication::platformName() == QStringLiteral("xcb")
@@ -1005,14 +1030,15 @@ void StreamVideoItem::syncCaptureState()
                 ? static_cast<std::uintptr_t>(window()->winId()) : 0,
             &rawInput);
     }
-    m_rawInputActive = desired && rawInput;
+    m_rawInputActive = desired && effectiveRelative && rawInput;
     const auto changed = m_captureActive != desired;
     m_captureActive = desired;
-    if (m_captureActive) {
+    if (m_captureActive && effectiveRelative && !WaylandPointerCapture::isWayland()
+            && !m_usesMacPointerCapture) {
         m_lastMousePosition = mapFromGlobal(QCursor::pos());
-        if (m_relativeMouse && !WaylandPointerCapture::isWayland()
-                && !m_usesMacPointerCapture) grabMouse();
+        grabMouse();
     } else {
+        if (m_captureActive) m_lastMousePosition = mapFromGlobal(QCursor::pos());
         ungrabMouse();
     }
     updateCursorConfinement();
@@ -1068,7 +1094,7 @@ QRect StreamVideoItem::cursorConfinementRect(const QRect &viewport, bool rawRela
 void StreamVideoItem::updateCursorConfinement()
 {
 #if defined(Q_OS_WIN)
-    if (!m_captureActive || !window() || !window()->isActive()) {
+    if (!m_captureActive || !shouldLockPointer() || !window() || !window()->isActive()) {
         releaseCursorConfinement();
         return;
     }
@@ -1141,7 +1167,7 @@ void StreamVideoItem::setRelativeMouse(bool relative)
     if (relative && !m_rawInputActive) releaseQtMouseButtons();
     m_relativeMouse = relative;
     if (relative) {
-        if (m_captureActive && !WaylandPointerCapture::isWayland()
+        if (m_captureActive && shouldLockPointer() && !WaylandPointerCapture::isWayland()
                 && !m_usesMacPointerCapture) {
             grabMouse();
             const auto anchor = mapToGlobal(QPointF(width() / 2.0, height() / 2.0)).toPoint();
@@ -1164,7 +1190,7 @@ void StreamVideoItem::setRemoteCursorShape(const QCursor &cursor)
 
 void StreamVideoItem::updateLocalCursor()
 {
-    if (!m_captureActive) {
+    if (!m_captureActive || !shouldLockPointer()) {
         unsetCursor();
         return;
     }
@@ -1182,7 +1208,8 @@ void StreamVideoItem::resetRemoteCursor()
     m_remoteCursorVisible = false;
     m_serverCursorComposited = s_nativeRuntime ? s_nativeRuntime->serverCursorComposited() : true;
     m_remoteCursor = QCursor();
-    setRelativeMouse(m_usesMacPointerCapture ? macRelativeMouseForRemoteCursor()
+    setRelativeMouse(m_usesMacPointerCapture
+        ? m_manualRelativeMouse.value_or(macRelativeMouseForRemoteCursor())
         : m_manualRelativeMouse.value_or(s_nativeRuntime && s_nativeRuntime->defaultRelativeMouse()));
     updateLocalCursor();
 }
@@ -1205,6 +1232,7 @@ void StreamVideoItem::setMacPointerLockEnabled(bool enabled)
     if (m_macPointerLockEnabled == enabled) return;
     m_macPointerLockEnabled = enabled;
     if (m_usesMacPointerCapture) {
+        m_manualRelativeMouse.reset();
         releaseInput();
         setRelativeMouse(macRelativeMouseForRemoteCursor());
         syncCaptureState();
@@ -1212,16 +1240,70 @@ void StreamVideoItem::setMacPointerLockEnabled(bool enabled)
     emit macPointerLockEnabledChanged();
 }
 
+bool StreamVideoItem::isWindowFullscreen() const
+{
+    return window() && window()->visibility() == QWindow::FullScreen;
+}
+
+bool StreamVideoItem::shouldLockPointer() const
+{
+    if (m_manualRelativeMouse.has_value()) {
+        return *m_manualRelativeMouse;
+    }
+    return !m_freeMouseInWindowed || isWindowFullscreen();
+}
+
+bool StreamVideoItem::freeMouseInWindowed() const
+{
+    return m_freeMouseInWindowed;
+}
+
+void StreamVideoItem::setFreeMouseInWindowed(bool enabled)
+{
+    if (m_freeMouseInWindowed == enabled) return;
+    m_freeMouseInWindowed = enabled;
+    m_manualRelativeMouse.reset();
+    if (m_pressedMouseButtons.isEmpty()) {
+        const bool autoRelative = m_usesMacPointerCapture
+            ? macRelativeMouseForRemoteCursor()
+            : (m_remoteCursorKnown
+                ? !m_remoteCursorVisible
+                : (s_nativeRuntime && s_nativeRuntime->defaultRelativeMouse()));
+        if (m_relativeMouse != autoRelative) {
+            m_relativeMouse = autoRelative;
+            emit relativeMouseChanged();
+        }
+    }
+    resynchronizeInput();
+    emit freeMouseInWindowedChanged();
+}
+
 void StreamVideoItem::togglePointerLock()
 {
     if (m_usesMacPointerCapture) {
+        if (m_freeMouseInWindowed && !isWindowFullscreen()) {
+            const bool currentlyLocked = m_relativeMouse && shouldLockPointer();
+            const bool nextLocked = !currentlyLocked;
+            m_manualRelativeMouse = nextLocked;
+            if (nextLocked && !m_macPointerLockEnabled) {
+                m_macPointerLockEnabled = true;
+                emit macPointerLockEnabledChanged();
+            }
+            releaseInput();
+            setRelativeMouse(nextLocked);
+            resynchronizeInput();
+            return;
+        }
+        m_manualRelativeMouse.reset();
         setMacPointerLockEnabled(!m_macPointerLockEnabled);
         return;
     }
-    m_manualRelativeMouse = !m_relativeMouse;
+    const bool currentlyLocked = m_relativeMouse && shouldLockPointer();
+    const bool nextLocked = !currentlyLocked;
+    m_manualRelativeMouse = nextLocked;
     releaseInput();
-    setRelativeMouse(*m_manualRelativeMouse);
-    syncCaptureState();
+    setRelativeMouse(nextLocked);
+    resynchronizeInput();
 }
 
 void StreamVideoItem::applyRemoteCursor(const QByteArray &bytes)
@@ -1235,13 +1317,14 @@ void StreamVideoItem::applyRemoteCursor(const QByteArray &bytes)
     const auto metadata = remoteCursorMetadata(bytes);
     m_remoteCursorKnown = true;
     m_remoteCursorVisible = !hidden;
-    setRelativeMouse(m_usesMacPointerCapture ? macRelativeMouseForRemoteCursor()
-                                           : m_manualRelativeMouse.value_or(hidden));
+    setRelativeMouse(m_usesMacPointerCapture
+        ? m_manualRelativeMouse.value_or(macRelativeMouseForRemoteCursor())
+        : m_manualRelativeMouse.value_or(hidden));
     updateLocalCursor();
     if (hidden) return;
 
     if (reposition && metadata.normalizedPosition && m_pressedMouseButtons.isEmpty()
-        && m_captureActive && !m_relativeMouse && !WaylandPointerCapture::isWayland()) {
+        && m_captureActive && shouldLockPointer() && !m_relativeMouse && !WaylandPointerCapture::isWayland()) {
         const auto local = mapRemoteCursorPosition(
             *metadata.normalizedPosition, m_videoSize, QSizeF(width(), height()));
         QCursor::setPos(mapToGlobal(local).toPoint());

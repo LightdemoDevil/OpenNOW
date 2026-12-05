@@ -3,6 +3,8 @@
 #include <QGuiApplication>
 #include <QPlatformSurfaceEvent>
 
+#include <algorithm>
+#include <cmath>
 #include <utility>
 
 namespace {
@@ -77,6 +79,11 @@ void WindowsWindowMoveLoop::setWindow(QWindow *window)
     attach();
 }
 
+void WindowsWindowMoveLoop::setAspectRatioProvider(std::function<double()> provider)
+{
+    m_aspectRatioProvider = std::move(provider);
+}
+
 bool WindowsWindowMoveLoop::eventFilter(QObject *watched, QEvent *event)
 {
     if (watched == m_window && event->type() == QEvent::PlatformSurface) {
@@ -104,6 +111,81 @@ qintptr WindowsWindowMoveLoop::dispatch(quint32 message, quintptr wParam, qintpt
     const auto operations = m_operations;
     const auto handle = m_handle;
     if (message == destroyMessage) detach();
+#if defined(Q_OS_WIN)
+    if (message == WM_SIZING && lParam != 0 && m_aspectRatioProvider && m_enabled()
+        && (GetKeyState(VK_SHIFT) & 0x8000) == 0) {
+        const double ratio = m_aspectRatioProvider();
+        if (ratio > 0.1 && ratio < 10.0) {
+            HWND hwnd = reinterpret_cast<HWND>(handle);
+            RECT wr{};
+            RECT cr{};
+            int frameW = 0;
+            int frameH = 0;
+            if (hwnd && GetWindowRect(hwnd, &wr) && GetClientRect(hwnd, &cr)) {
+                frameW = std::max(0, int((wr.right - wr.left) - (cr.right - cr.left)));
+                frameH = std::max(0, int((wr.bottom - wr.top) - (cr.bottom - cr.top)));
+            }
+            auto *rect = reinterpret_cast<RECT *>(lParam);
+            constexpr int minInnerW = 320;
+            constexpr int minInnerH = 180;
+            int innerW = std::max(minInnerW, int(rect->right - rect->left) - frameW);
+            int innerH = std::max(minInnerH, int(rect->bottom - rect->top) - frameH);
+            switch (wParam) {
+            case WMSZ_LEFT:
+                innerH = std::max(minInnerH, int(std::lround(innerW / ratio)));
+                innerW = std::max(minInnerW, int(std::lround(innerH * ratio)));
+                rect->left = rect->right - (innerW + frameW);
+                rect->bottom = rect->top + (innerH + frameH);
+                break;
+            case WMSZ_RIGHT:
+                innerH = std::max(minInnerH, int(std::lround(innerW / ratio)));
+                innerW = std::max(minInnerW, int(std::lround(innerH * ratio)));
+                rect->right = rect->left + (innerW + frameW);
+                rect->bottom = rect->top + (innerH + frameH);
+                break;
+            case WMSZ_TOP:
+                innerW = std::max(minInnerW, int(std::lround(innerH * ratio)));
+                innerH = std::max(minInnerH, int(std::lround(innerW / ratio)));
+                rect->top = rect->bottom - (innerH + frameH);
+                rect->right = rect->left + (innerW + frameW);
+                break;
+            case WMSZ_BOTTOM:
+                innerW = std::max(minInnerW, int(std::lround(innerH * ratio)));
+                innerH = std::max(minInnerH, int(std::lround(innerW / ratio)));
+                rect->bottom = rect->top + (innerH + frameH);
+                rect->right = rect->left + (innerW + frameW);
+                break;
+            case WMSZ_TOPLEFT:
+                innerH = std::max(minInnerH, int(std::lround(innerW / ratio)));
+                innerW = std::max(minInnerW, int(std::lround(innerH * ratio)));
+                rect->left = rect->right - (innerW + frameW);
+                rect->top = rect->bottom - (innerH + frameH);
+                break;
+            case WMSZ_TOPRIGHT:
+                innerH = std::max(minInnerH, int(std::lround(innerW / ratio)));
+                innerW = std::max(minInnerW, int(std::lround(innerH * ratio)));
+                rect->right = rect->left + (innerW + frameW);
+                rect->top = rect->bottom - (innerH + frameH);
+                break;
+            case WMSZ_BOTTOMLEFT:
+                innerH = std::max(minInnerH, int(std::lround(innerW / ratio)));
+                innerW = std::max(minInnerW, int(std::lround(innerH * ratio)));
+                rect->left = rect->right - (innerW + frameW);
+                rect->bottom = rect->top + (innerH + frameH);
+                break;
+            case WMSZ_BOTTOMRIGHT:
+                innerH = std::max(minInnerH, int(std::lround(innerW / ratio)));
+                innerW = std::max(minInnerW, int(std::lround(innerH * ratio)));
+                rect->right = rect->left + (innerW + frameW);
+                rect->bottom = rect->top + (innerH + frameH);
+                break;
+            default:
+                break;
+            }
+            return 1;
+        }
+    }
+#endif
     const auto command = wParam & 0xfff0;
     if (message != systemCommandMessage || (command != moveCommand && command != sizeCommand)
         || !m_enabled())
