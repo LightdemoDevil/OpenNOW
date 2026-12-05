@@ -107,6 +107,15 @@ fn reported_native_session(session: &Value) -> bool {
         || value_i64(&session["sessionRequestData"]["streamerVersion"]) == Some(14)
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct DetachedQueueSession {
+    pub session_id: String,
+    pub control_base: String,
+    pub zone: String,
+    pub app_id: String,
+    pub info: Value,
+}
+
 #[derive(Clone)]
 struct ActiveSession {
     session_id: String,
@@ -1724,6 +1733,30 @@ impl CloudMatchService {
         {
             *active = None;
         }
+    }
+
+    /// Detach the current foreground queue/session from local CloudMatch state
+    /// without issuing DELETE to the upstream server so background multi-queue
+    /// can continue polling it across an account switch.
+    pub(crate) fn detach_active_for_background(
+        &self,
+    ) -> Result<Option<DetachedQueueSession>, ServiceError> {
+        let active_opt = {
+            let active = self.active.lock().expect("CloudMatch state poisoned");
+            active.clone()
+        };
+        let Some(state) = active_opt else {
+            return Ok(None);
+        };
+        let detached = DetachedQueueSession {
+            session_id: state.session_id.clone(),
+            control_base: state.control_base.clone(),
+            zone: state.zone.clone(),
+            app_id: state.app_id.clone(),
+            info: state.info.clone(),
+        };
+        let _ = self.complete_stop(&state.session_id)?;
+        Ok(Some(detached))
     }
 
     fn get_session(

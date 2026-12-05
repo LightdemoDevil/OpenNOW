@@ -24,6 +24,7 @@
 #include <QStandardPaths>
 #include <QUrl>
 #include <QUrlQuery>
+#include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QProcess>
@@ -571,6 +572,11 @@ bool AppController::handleArguments(const QStringList &arguments)
     };
     QString appId;
     QString title;
+    QString claimSessionId;
+    QString claimRegion;
+    QString claimAppId;
+    QString claimTitle;
+    bool autoAntiAfk = false;
     for (qsizetype index = 0; index < arguments.size(); ++index) {
         const auto argument = arguments.at(index);
         const QUrl directLaunchUrl(argument);
@@ -592,6 +598,11 @@ bool AppController::handleArguments(const QStringList &arguments)
         }
         const auto separator = argument.indexOf(u'=');
         const auto flag = separator < 0 ? argument : argument.first(separator);
+        if (flag == u"--auto-anti-afk"_s) {
+            autoAntiAfk = (separator < 0)
+                || (argument.sliced(separator + 1).compare(u"false"_s, Qt::CaseInsensitive) != 0);
+            continue;
+        }
         auto value = separator < 0
             ? (index + 1 < arguments.size() && !arguments.at(index + 1).startsWith(u"--"_s)
                    ? arguments.at(index + 1)
@@ -609,11 +620,28 @@ bool AppController::handleArguments(const QStringList &arguments)
             if (numeric) appId = value;
         } else if (titleFlags.contains(flag) && !value.isEmpty()) {
             title = value;
+        } else if (flag == u"--claim-session-id"_s && !value.isEmpty()) {
+            claimSessionId = value;
+        } else if (flag == u"--claim-region"_s && !value.isEmpty()) {
+            claimRegion = value;
+        } else if (flag == u"--claim-app-id"_s) {
+            bool numeric = false;
+            value.toULongLong(&numeric);
+            if (numeric) claimAppId = value;
+        } else if (flag == u"--claim-title"_s && !value.isEmpty()) {
+            claimTitle = value;
         }
     }
-    if (appId.isEmpty() && title.isEmpty()) return false;
-    emit directLaunchRequested(appId, title);
-    return true;
+    bool handled = false;
+    if (!appId.isEmpty() || !title.isEmpty()) {
+        emit directLaunchRequested(appId, title);
+        handled = true;
+    }
+    if (!claimSessionId.isEmpty()) {
+        emit autoClaimRequested(claimSessionId, claimRegion, claimAppId, claimTitle, autoAntiAfk);
+        handled = true;
+    }
+    return handled;
 }
 
 void AppController::setReducedMotion(bool reducedMotion)
@@ -739,24 +767,52 @@ QString sanitizeParallelAccountKey(const QString &raw)
     return out.left(48);
 }
 
-QString parallelAccountDataDir(const QString &sanitizedKey)
+QString primaryCoreDataDir()
 {
     const QString envBase = qEnvironmentVariable("OPENNOW_DATA_DIR").trimmed();
-    QString base = !envBase.isEmpty()
-        ? QDir::cleanPath(envBase)
-        : QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
+    if (!envBase.isEmpty()) {
+        QDir dir(QDir::cleanPath(envBase));
+        QDir parent(dir.filePath(u".."_s));
+        parent.makeAbsolute();
+        if (parent.dirName() == u"parallel-accounts"_s && parent.cdUp())
+            return QDir::cleanPath(parent.path());
+        return QDir::cleanPath(envBase);
+    }
+#ifdef Q_OS_WIN
+    const QString roaming = qEnvironmentVariable("APPDATA").trimmed();
+    if (!roaming.isEmpty())
+        return QDir(roaming).filePath(u"OpenNOW"_s);
+#endif
+#ifdef Q_OS_MACOS
+    QString base = QStandardPaths::writableLocation(QStandardPaths::GenericDataLocation);
+#else
+    QString base = QStandardPaths::writableLocation(QStandardPaths::GenericConfigLocation);
+#endif
     if (base.isEmpty())
-        base = QDir::homePath() + u"/.opennow"_s;
-    return QDir(base).filePath(u"parallel-accounts/"_s + sanitizedKey);
+        base = QDir::homePath() + u"/.config"_s;
+    return QDir(base).filePath(u"OpenNOW"_s);
 }
 
-void ensureParallelSettings(const QString &dataDir)
+QString parallelAccountDataDir(const QString &sanitizedKey)
+{
+    return QDir(primaryCoreDataDir()).filePath(u"parallel-accounts/"_s + sanitizedKey);
+}
+
+void ensureParallelSettings(const QString &parentDataDir, const QString &dataDir)
 {
     QDir().mkpath(dataDir);
     const QString settingsPath = QDir(dataDir).filePath(u"settings.json"_s);
     QJsonObject obj;
     QFile readFile(settingsPath);
-    if (readFile.open(QIODevice::ReadOnly)) {
+    if (!readFile.exists() && !parentDataDir.isEmpty()) {
+        QFile parentFile(QDir(parentDataDir).filePath(u"settings.json"_s));
+        if (parentFile.open(QIODevice::ReadOnly)) {
+            const auto doc = QJsonDocument::fromJson(parentFile.readAll());
+            if (doc.isObject())
+                obj = doc.object();
+            parentFile.close();
+        }
+    } else if (readFile.open(QIODevice::ReadOnly)) {
         const auto doc = QJsonDocument::fromJson(readFile.readAll());
         if (doc.isObject())
             obj = doc.object();
@@ -770,11 +826,76 @@ void ensureParallelSettings(const QString &dataDir)
         obj.insert(u"sessionCounterEnabled"_s, true);
     if (!obj.contains(u"showAntiAfkIndicator"_s))
         obj.insert(u"showAntiAfkIndicator"_s, true);
+    obj.insert(u"onboardingCompleted"_s, true);
 
     QSaveFile saveFile(settingsPath);
     if (saveFile.open(QIODevice::WriteOnly)) {
         saveFile.write(QJsonDocument(obj).toJson(QJsonDocument::Indented));
         saveFile.commit();
+    }
+}
+
+void syncParallelAccountCredentials(const QString &parentDataDir,
+                                    const QString &parallelDataDir,
+                                    const QString &targetAccountId)
+{
+    if (parentDataDir.isEmpty() || parallelDataDir.isEmpty() || parentDataDir == parallelDataDir)
+        return;
+    QDir().mkpath(parallelDataDir);
+
+    const QString srcIdentity = QDir(parentDataDir).filePath(u"device-identity.json"_s);
+    const QString dstIdentity = QDir(parallelDataDir).filePath(u"device-identity.json"_s);
+    if (QFileInfo::exists(srcIdentity) && !QFileInfo::exists(dstIdentity))
+        QFile::copy(srcIdentity, dstIdentity);
+
+    for (const QString &sub : {u"secure-sessions"_s, u"fallback-sessions"_s}) {
+        const QDir srcDir(QDir(parentDataDir).filePath(sub));
+        if (!srcDir.exists())
+            continue;
+        const QDir dstDir(QDir(parallelDataDir).filePath(sub));
+        QDir().mkpath(dstDir.path());
+        const auto entries = srcDir.entryInfoList(QDir::Files | QDir::NoDotAndDotDot);
+        for (const QFileInfo &entry : entries) {
+            const QString dstFile = dstDir.filePath(entry.fileName());
+            const QFileInfo dstInfo(dstFile);
+            if (!dstInfo.exists()
+                    || dstInfo.size() != entry.size()
+                    || dstInfo.lastModified() < entry.lastModified()) {
+                if (dstInfo.exists())
+                    QFile::remove(dstFile);
+                QFile::copy(entry.filePath(), dstFile);
+            }
+        }
+    }
+
+    const QString srcAccounts = QDir(parentDataDir).filePath(u"accounts.json"_s);
+    QFile accountsFile(srcAccounts);
+    if (!accountsFile.open(QIODevice::ReadOnly))
+        return;
+    const auto doc = QJsonDocument::fromJson(accountsFile.readAll());
+    accountsFile.close();
+    if (!doc.isObject())
+        return;
+
+    QJsonObject obj = doc.object();
+    const QString trimmedTarget = targetAccountId.trimmed();
+    if (!trimmedTarget.isEmpty()) {
+        const QJsonArray accounts = obj.value(u"accounts"_s).toArray();
+        for (const QJsonValue &val : accounts) {
+            const QJsonObject acc = val.toObject();
+            const QString uid = acc.value(u"userId"_s).toString();
+            const QString display = acc.value(u"displayName"_s).toString();
+            if (uid == trimmedTarget || (!display.isEmpty() && display == trimmedTarget)) {
+                obj.insert(u"activeUserId"_s, uid);
+                break;
+            }
+        }
+    }
+
+    QSaveFile saveAccounts(QDir(parallelDataDir).filePath(u"accounts.json"_s));
+    if (saveAccounts.open(QIODevice::WriteOnly)) {
+        saveAccounts.write(QJsonDocument(obj).toJson(QJsonDocument::Indented));
+        saveAccounts.commit();
     }
 }
 
@@ -864,8 +985,24 @@ bool AppController::isParallelAccountRunning(const QString &accountKey) const
 
 bool AppController::launchOrFocusParallelAccount(const QString &accountKey)
 {
+    return launchOrFocusParallelAccountWithSession(accountKey, {}, {}, {}, {}, false);
+}
+
+bool AppController::launchOrFocusParallelAccountWithSession(const QString &accountKey,
+                                                          const QString &sessionId,
+                                                          const QString &region,
+                                                          const QString &appId,
+                                                          const QString &gameTitle,
+                                                          bool autoAntiAfk)
+{
     const QString key = sanitizeParallelAccountKey(accountKey);
-    if (isParallelAccountRunning(key)) {
+    const QString trimmedSessionId = sessionId.trimmed();
+    const QString trimmedAppId = appId.trimmed();
+    const QString trimmedTitle = gameTitle.trimmed();
+    const QString parentDataDir = primaryCoreDataDir();
+    const QString dataDir = parallelAccountDataDir(key);
+
+    if (trimmedSessionId.isEmpty() && trimmedAppId.isEmpty() && isParallelAccountRunning(key)) {
 #ifdef Q_OS_WIN
         return focusWindowsPid(m_parallelPids.value(key, 0));
 #else
@@ -873,12 +1010,29 @@ bool AppController::launchOrFocusParallelAccount(const QString &accountKey)
 #endif
     }
 
-    const QString dataDir = parallelAccountDataDir(key);
-    ensureParallelSettings(dataDir);
+    ensureParallelSettings(parentDataDir, dataDir);
+    syncParallelAccountCredentials(parentDataDir, dataDir, accountKey);
+
+    QStringList args;
+    if (!trimmedSessionId.isEmpty()) {
+        args << (u"--claim-session-id="_s + trimmedSessionId);
+        if (!region.trimmed().isEmpty())
+            args << (u"--claim-region="_s + region.trimmed());
+        if (!trimmedAppId.isEmpty())
+            args << (u"--claim-app-id="_s + trimmedAppId);
+        if (!trimmedTitle.isEmpty())
+            args << (u"--claim-title="_s + trimmedTitle);
+        if (autoAntiAfk)
+            args << u"--auto-anti-afk"_s;
+    } else if (!trimmedAppId.isEmpty()) {
+        args << (u"--launch-app-id="_s + trimmedAppId);
+        if (!trimmedTitle.isEmpty())
+            args << (u"--launch-title="_s + trimmedTitle);
+    }
 
     QProcess process;
     process.setProgram(QCoreApplication::applicationFilePath());
-    process.setArguments({});
+    process.setArguments(args);
     process.setWorkingDirectory(QCoreApplication::applicationDirPath());
     QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
     env.insert(u"OPENNOW_DATA_DIR"_s, dataDir);
@@ -887,7 +1041,8 @@ bool AppController::launchOrFocusParallelAccount(const QString &accountKey)
     qint64 pid = 0;
     if (!process.startDetached(&pid) || pid <= 0)
         return false;
-    m_parallelPids.insert(key, pid);
+    if (!isParallelAccountRunning(key))
+        m_parallelPids.insert(key, pid);
     return true;
 }
 

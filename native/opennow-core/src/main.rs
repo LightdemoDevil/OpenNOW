@@ -923,6 +923,13 @@ fn dispatch(
                 .map(|value| (value, None))
                 .map_err(gfn_error)
         }
+        "multiqueue.adopt_active" => {
+            let game_title = params["gameTitle"].as_str().unwrap_or_default();
+            core.multi_queue
+                .adopt_active(game_title)
+                .map(|value| (value, None))
+                .map_err(gfn_error)
+        }
         "streamer.detect" => {
             let settings = core.settings.lock().expect("settings poisoned").all();
             core.streamer

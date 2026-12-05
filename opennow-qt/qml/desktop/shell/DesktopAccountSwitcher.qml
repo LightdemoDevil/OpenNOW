@@ -22,7 +22,7 @@ FocusScope {
     readonly property var others: (ShellStore.savedAccounts || []).filter(account => !ShellStore.isActiveAccount(account))
     readonly property int tileCount: others.length + 1
     readonly property var actions: [
-        { key: "parallel-switch", icon: "desktop-sliders.svg", label: root.currentOther ? (root.isAccountReady(root.currentOther.userId) ? qsTr("Switch (No-Kill) · 🟢 Sẵn sàng!") : qsTr("Switch / Open parallel: %1 (No-Kill)").arg(String(root.currentOther.displayName || root.currentOther.userId || "Account"))) : qsTr("Open new parallel window (No-Kill)") },
+        { key: "parallel-switch", icon: "desktop-sliders.svg", label: root.currentOther ? (root.isAccountReady(root.currentOther.userId) ? qsTr("Switch & vào ngay (No-Kill) · 🟢 Sẵn sàng!") : root.isAccountQueuing(root.currentOther.userId) ? qsTr("Mở song song: %1 (No-Kill)").arg(String(root.currentOther.displayName || root.currentOther.userId || "Account")) : qsTr("Mở song song & vào %1: %2 (No-Kill)").arg(root.resolvedQueueGame().title).arg(String(root.currentOther.displayName || root.currentOther.userId || "Account"))) : qsTr("Open new parallel window (No-Kill)") },
         { key: "manage", icon: "desktop-pencil.svg", label: qsTr("Manage accounts") },
         { key: "settings", icon: "desktop-sliders.svg", label: qsTr("Account settings") },
         { key: "sign-out", icon: "desktop-logout.svg", label: qsTr("Sign out of %1").arg(activeName) }
@@ -169,6 +169,12 @@ FocusScope {
                 : "slot_" + String((ShellStore.savedAccounts || []).length + 1)
             if (root.currentOther && root.isAccountReady(root.currentOther.userId)) {
                 ShellStore.takeReadyBackgroundSession(String(root.currentOther.userId))
+            } else if (root.currentOther && root.isAccountQueuing(root.currentOther.userId)) {
+                AppController.launchOrFocusParallelAccount(targetKey)
+            } else if (root.currentOther) {
+                const game = root.resolvedQueueGame()
+                AppController.launchOrFocusParallelAccountWithSession(
+                    targetKey, "", "", game.appId, game.title, ShellStore.multiQueueAutoHold)
             } else {
                 AppController.launchOrFocusParallelAccount(targetKey)
             }
@@ -517,6 +523,32 @@ FocusScope {
                                     font.pixelSize: root.u(11)
                                     font.weight: Font.Bold
                                 }
+                            }
+                        }
+                        AbstractButton {
+                            id: autoHoldBtn
+                            width: parent.width
+                            height: root.u(24)
+                            focusPolicy: Qt.NoFocus
+                            onClicked: ShellStore.multiQueueAutoHold = !ShellStore.multiQueueAutoHold
+                            background: Rectangle {
+                                radius: root.u(6)
+                                color: ShellStore.multiQueueAutoHold ? "#122B22" : "transparent"
+                                border.width: 1
+                                border.color: ShellStore.multiQueueAutoHold ? "#10B981" : DesktopTokens.seam
+                            }
+                            contentItem: Text {
+                                anchors.centerIn: parent
+                                elide: Text.ElideRight
+                                text: ShellStore.multiQueueAutoHold
+                                    ? qsTr("🛡 Tự nhận + Anti-AFK: BẬT (khi quên nhận)")
+                                    : qsTr("🛡 Tự nhận + Anti-AFK: TẮT")
+                                color: ShellStore.multiQueueAutoHold
+                                    ? (Theme.lightMode ? "#047857" : "#6EE7B7")
+                                    : DesktopTokens.textMuted
+                                font.family: DesktopTokens.monoFont
+                                font.pixelSize: root.u(10)
+                                font.weight: Font.DemiBold
                             }
                         }
                     }

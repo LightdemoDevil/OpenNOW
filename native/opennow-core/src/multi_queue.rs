@@ -280,6 +280,57 @@ impl MultiQueueService {
         }))
     }
 
+    /// Move the active foreground queue session into background multi-queue polling
+    /// without terminating it on CloudMatch, allowing safe account switching.
+    pub fn adopt_active(&self, game_title: &str) -> Result<Value, ServiceError> {
+        let (auth, detached) = self.gfn.detach_active_session_for_background()?;
+        let account_id = auth.user.user_id.trim().to_owned();
+        if account_id.is_empty() {
+            return Err(ServiceError::invalid("Active account has no userId"));
+        }
+        let display_name = if auth.user.display_name.trim().is_empty() {
+            account_id.clone()
+        } else {
+            auth.user.display_name.trim().to_owned()
+        };
+        let now = now_ms();
+        let (entry, became_ready) = build_adopted_entry(&account_id, &display_name, game_title, &detached, now);
+
+        {
+            let mut slots = self.slots.lock().expect("MultiQueue slots poisoned");
+            if !slots.contains_key(&account_id) && active_slot_count(&slots) >= MAX_BACKGROUND_QUEUES
+            {
+                return Err(ServiceError::invalid(format!(
+                    "Maximum {MAX_BACKGROUND_QUEUES} concurrent background queue accounts reached"
+                )));
+            }
+            slots.insert(
+                account_id,
+                QueueSlot {
+                    entry: entry.clone(),
+                    control_base: detached.control_base,
+                    last_poll_ms: now,
+                },
+            );
+        }
+
+        self.ensure_poller_started();
+        let snapshot = self.list();
+        let _ = self.output_tx.send(json!({
+            "type": "event",
+            "name": "multiqueue.changed",
+            "payload": snapshot
+        }));
+        if became_ready {
+            let _ = self.output_tx.send(json!({
+                "type": "event",
+                "name": "multiqueue.ready",
+                "payload": entry
+            }));
+        }
+        Ok(snapshot)
+    }
+
     fn best_effort_delete_session(&self, account_id: &str, control_base: &str, session_id: &str) {
         let Ok(auth) = self.gfn.account_auth_for_queue(account_id) else {
             return;
@@ -498,6 +549,71 @@ pub(crate) fn apply_poll_payload(
     }
 }
 
+fn build_adopted_entry(
+    account_id: &str,
+    display_name: &str,
+    game_title: &str,
+    detached: &cloudmatch::DetachedQueueSession,
+    now: u64,
+) -> (BackgroundQueueEntry, bool) {
+    let status_code = cloudmatch::value_i64(&detached.info["status"]).unwrap_or(1);
+    let title = if !game_title.trim().is_empty() {
+        game_title.trim().to_owned()
+    } else if let Some(info_title) = detached.info["title"].as_str().filter(|v| !v.trim().is_empty()) {
+        info_title.trim().to_owned()
+    } else {
+        format!("Game {}", detached.app_id)
+    };
+    let region = if !detached.zone.trim().is_empty() {
+        detached.zone.trim().to_owned()
+    } else {
+        detached.control_base.clone()
+    };
+
+    if status_code == 2 {
+        return (
+            BackgroundQueueEntry {
+                account_id: account_id.to_owned(),
+                display_name: display_name.to_owned(),
+                game_id: detached.app_id.clone(),
+                game_title: title,
+                region,
+                session_id: detached.session_id.clone(),
+                status: "ready".to_owned(),
+                queue_position: None,
+                estimated_wait_sec: Some(0),
+                detail: "Rig ready! Click Switch (No-Kill) to launch.".to_owned(),
+                updated_at: now,
+            },
+            true,
+        );
+    }
+
+    let queue_position = cloudmatch::value_i64(&detached.info["queuePosition"]).filter(|p| *p > 0);
+    let estimated_wait_sec =
+        cloudmatch::value_i64(&detached.info["estimatedWaitSec"]).filter(|s| *s > 0);
+    let detail = match queue_position {
+        Some(position) => format!("Queue position #{position}"),
+        None => "Queued in background".to_owned(),
+    };
+    (
+        BackgroundQueueEntry {
+            account_id: account_id.to_owned(),
+            display_name: display_name.to_owned(),
+            game_id: detached.app_id.clone(),
+            game_title: title,
+            region,
+            session_id: detached.session_id.clone(),
+            status: "queuing".to_owned(),
+            queue_position,
+            estimated_wait_sec,
+            detail,
+            updated_at: now,
+        },
+        false,
+    )
+}
+
 fn estimated_wait_sec(session: &Value) -> Option<i64> {
     [
         &session["seatSetupInfo"]["estimatedWaitTimeInSec"],
@@ -656,5 +772,54 @@ mod tests {
         assert!(slots.contains_key("acc_c"));
         assert_eq!(slots.get("acc_a").unwrap().entry.status, "queuing");
         assert_eq!(slots.get("acc_c").unwrap().entry.status, "queuing");
+    }
+
+    #[test]
+    fn adopting_active_queue_preserves_session_and_position() {
+        let queuing_detached = cloudmatch::DetachedQueueSession {
+            session_id: "sess_fg_1".to_owned(),
+            control_base: "https://jp-east.cloudmatchbeta.nvidiagrid.net".to_owned(),
+            zone: "https://jp-east.cloudmatchbeta.nvidiagrid.net".to_owned(),
+            app_id: "102241311".to_owned(),
+            info: json!({
+                "sessionId": "sess_fg_1",
+                "status": 1,
+                "queuePosition": 35,
+                "estimatedWaitSec": 240
+            }),
+        };
+        let (entry, became_ready) = build_adopted_entry(
+            "acc_fg",
+            "clonelanthu",
+            "Honkai: Star Rail",
+            &queuing_detached,
+            5000,
+        );
+        assert!(!became_ready);
+        assert_eq!(entry.session_id, "sess_fg_1");
+        assert_eq!(entry.status, "queuing");
+        assert_eq!(entry.queue_position, Some(35));
+        assert_eq!(entry.estimated_wait_sec, Some(240));
+        assert_eq!(entry.game_title, "Honkai: Star Rail");
+
+        let ready_detached = cloudmatch::DetachedQueueSession {
+            info: json!({
+                "sessionId": "sess_fg_1",
+                "status": 2,
+                "queuePosition": 0
+            }),
+            ..queuing_detached
+        };
+        let (ready_entry, ready_flag) = build_adopted_entry(
+            "acc_fg",
+            "clonelanthu",
+            "Honkai: Star Rail",
+            &ready_detached,
+            6000,
+        );
+        assert!(ready_flag);
+        assert_eq!(ready_entry.status, "ready");
+        assert_eq!(ready_entry.session_id, "sess_fg_1");
+        assert_eq!(ready_entry.queue_position, None);
     }
 }

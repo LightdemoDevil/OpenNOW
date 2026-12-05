@@ -915,6 +915,11 @@ ApplicationWindow {
                 window.cancelConsoleLaunch()
                 ShellStore.acceptDirectLaunch(appId, title)
             }
+            function onAutoClaimRequested(sessionId, region, appId, gameTitle, autoAntiAfk) {
+                window.startupLaunchConsidered = true
+                window.cancelConsoleLaunch()
+                ShellStore.acceptAutoClaim(sessionId, region, appId, gameTitle, autoAntiAfk)
+            }
         }
         Connections {
             target: ShellStore
@@ -1075,6 +1080,8 @@ ApplicationWindow {
         z: 1200
         onCancelRequested: ShellStore.cancelAccountSwitch()
         onConfirmRequested: ShellStore.confirmAccountSwitch()
+        onKeepQueueSwitchRequested: ShellStore.keepQueueAndSwitchAccount()
+        onParallelSwitchRequested: ShellStore.openParallelForSwitchAccount()
     }
 
     Item {

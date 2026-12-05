@@ -74,6 +74,12 @@ public:
     Q_INVOKABLE void restartApplication();
     Q_INVOKABLE bool handleArguments(const QStringList &arguments);
     Q_INVOKABLE bool launchOrFocusParallelAccount(const QString &accountKey);
+    Q_INVOKABLE bool launchOrFocusParallelAccountWithSession(const QString &accountKey,
+                                                             const QString &sessionId,
+                                                             const QString &region,
+                                                             const QString &appId,
+                                                             const QString &gameTitle,
+                                                             bool autoAntiAfk = true);
     Q_INVOKABLE bool isParallelAccountRunning(const QString &accountKey) const;
     Q_INVOKABLE bool closeParallelAccount(const QString &accountKey);
 
@@ -101,6 +107,9 @@ signals:
     void applicationExitCommitted();
     void restartRequested();
     void directLaunchRequested(const QString &appId, const QString &title);
+    void autoClaimRequested(const QString &sessionId, const QString &region,
+                            const QString &appId, const QString &gameTitle,
+                            bool autoAntiAfk);
 
 private:
     bool applyOverlay(const QString &overlay);

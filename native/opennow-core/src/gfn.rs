@@ -2979,6 +2979,28 @@ impl GfnService {
         }
     }
 
+    /// Move the active foreground queue/session out of `CloudMatchService` along
+    /// with the currently signed-in account so `MultiQueueService` can keep polling it.
+    pub(crate) fn detach_active_session_for_background(
+        &self,
+    ) -> Result<(AuthSession, crate::cloudmatch::DetachedQueueSession), ServiceError> {
+        let auth = {
+            let state = self.state.lock().expect("GFN state poisoned");
+            state.session.clone().ok_or_else(|| ServiceError {
+                code: "authentication_required",
+                message: "No active signed-in account".to_owned(),
+            })?
+        };
+        let detached = self
+            .cloudmatch
+            .detach_active_for_background()?
+            .ok_or_else(|| ServiceError {
+                code: "not_found",
+                message: "No active foreground queue session to move to background".to_owned(),
+            })?;
+        Ok((auth, detached))
+    }
+
     fn refresh_session(&self, session: &AuthSession) -> Result<AuthSession, ServiceError> {
         self.refresh_session_with(session, true)
     }

@@ -133,6 +133,7 @@ QtObject {
             root.consoleSurfaceRequested(root.settings.launchInConsoleMode === true)
             root.onboardingCompleted()
             Qt.callLater(root.resolveDirectLaunch)
+            Qt.callLater(root.resolvePendingAutoClaim)
         }
     }
     readonly property bool onboardingRequired: onboardingOwner.needed
@@ -331,7 +332,13 @@ QtObject {
     property var multiQueueItems: []
     property string multiQueueRequestId: ""
     property string multiQueueTakeRequestId: ""
+    property string multiQueueAdoptRequestId: ""
     property string multiQueueError: ""
+    property bool multiQueueAutoHold: true
+    property var multiQueueAutoClaimedSessions: ({})
+    property var pendingAutoClaim: null
+    property string pendingAutoAntiAfkSessionId: ""
+    property bool sessionClaimIsAutoHold: false
     property alias gameAccounts: accountServicesOwner.gameAccounts
     readonly property alias actionableGameAccounts: accountServicesOwner.actionableGameAccounts
     property alias gameAccountsState: accountServicesOwner.gameAccountsState
@@ -1837,6 +1844,64 @@ QtObject {
         }, 15000)
     }
 
+    function acceptAutoClaim(sessionId, region, appId, gameTitle, autoAntiAfk) {
+        pendingAutoClaim = {
+            sessionId: String(sessionId || "").trim(),
+            region: String(region || "").trim(),
+            appId: String(appId || "0").trim(),
+            gameTitle: String(gameTitle || "").trim(),
+            autoAntiAfk: Boolean(autoAntiAfk)
+        }
+        resolvePendingAutoClaim()
+    }
+
+    function resolvePendingAutoClaim() {
+        if (!pendingAutoClaim || !pendingAutoClaim.sessionId || !ready || !signedIn
+                || activeSession || sessionClaimRequestId !== ""
+                || Object.keys(settings).length === 0 || onboardingRequired || onboardingSaving)
+            return
+        const req = pendingAutoClaim
+        pendingAutoClaim = null
+        pendingAutoAntiAfkSessionId = req.autoAntiAfk ? req.sessionId : ""
+        sessionClaimIsAutoHold = true
+        sessionClaimIsRecovery = false
+        streamState = "resuming"
+        streamMessage = qsTr("Đang tự động nhận phiên sẵn sàng…")
+        sessionClaimRequestId = CoreClient.request("session.claim", {
+            sessionId: req.sessionId,
+            streamingBaseUrl: req.region,
+            appId: req.appId || "0",
+            recoveryMode: true
+        }, 35000)
+    }
+
+    function keepQueueAndSwitchAccount() {
+        const target = accountSwitchConfirmTarget
+        accountSwitchConfirmTarget = null
+        AppController.showOverlay("")
+        if (!target)
+            return
+        pendingAccountSwitch = target
+        accountMessage = ""
+        if (activeSession && Number(activeSession.status || 0) < 2 && multiQueueAdoptRequestId === "") {
+            streamPollTimer.stop()
+            multiQueueAdoptRequestId = CoreClient.request("multiqueue.adopt_active", {
+                gameTitle: sessionGameTitle(activeSession)
+            }, 15000)
+        } else {
+            continuePendingAccountSwitch()
+        }
+    }
+
+    function openParallelForSwitchAccount() {
+        const target = accountSwitchConfirmTarget
+        accountSwitchConfirmTarget = null
+        AppController.showOverlay("")
+        if (!target)
+            return
+        AppController.launchOrFocusParallelAccount(String(target.userId || target.displayName || "slot2"))
+    }
+
     function openPin(mode, account) {
         pinMode = mode
         pinTargetUserId = account && account.userId ? account.userId : (authSession ? authSession.user.userId : "")
@@ -2654,6 +2719,15 @@ QtObject {
         if (status === "streaming") {
             if (!wasStreaming && streamRecordingAttempt)
                 streamRecordingAttempt = Object.assign({}, streamRecordingAttempt, {awaitingMedia: false})
+            if (root.pendingAutoAntiAfkSessionId !== "" && root.activeSession
+                    && String(root.activeSession.sessionId || "") === root.pendingAutoAntiAfkSessionId) {
+                root.pendingAutoAntiAfkSessionId = ""
+                if (!root.antiAfkEnabled) {
+                    root.antiAfkEnabled = true
+                    root.streamControlMessage = qsTr("Anti-AFK on (Tự giữ phiên)")
+                    root.controlStream("anti-afk-pulse")
+                }
+            }
             resumeStreamRecording()
             return
         }
@@ -4299,6 +4373,7 @@ QtObject {
             } else if (requestId === root.settingsRequestId && result.settings) {
                 settingsOwner.acceptSettings(result, true)
                 root.resolveDirectLaunch()
+                root.resolvePendingAutoClaim()
                 root.showSavedAccountSelection()
                 root.syncDiscordPresence()
                 root.refreshStreamerDetection()
@@ -4306,12 +4381,26 @@ QtObject {
                 root.multiQueueRequestId = ""
                 root.multiQueueItems = result.items || []
                 root.multiQueueError = ""
+            } else if (requestId === root.multiQueueAdoptRequestId) {
+                root.multiQueueAdoptRequestId = ""
+                root.multiQueueItems = result.items || []
+                root.multiQueueError = ""
+                root.streamPollTimer.stop()
+                root.activeSession = null
+                root.streamer = null
+                root.streamState = "idle"
+                root.streamMessage = ""
+                root.pendingLaunchParams = null
+                root.conflictSession = null
+                root.continuePendingAccountSwitch()
             } else if (requestId === root.multiQueueTakeRequestId) {
                 root.multiQueueTakeRequestId = ""
                 if (result && result.sessionId) {
                     const sameActiveUser = root.authSession && root.authSession.user
                         && String(root.authSession.user.userId) === String(result.accountId || "")
                     if (!root.activeSession && sameActiveUser && root.sessionClaimRequestId === "") {
+                        root.pendingAutoAntiAfkSessionId = root.multiQueueAutoHold ? String(result.sessionId) : ""
+                        root.sessionClaimIsAutoHold = root.multiQueueAutoHold
                         root.sessionClaimIsRecovery = false
                         root.sessionClaimRequestId = CoreClient.request("session.claim", {
                             sessionId: String(result.sessionId),
@@ -4320,7 +4409,14 @@ QtObject {
                             recoveryMode: true
                         }, 35000)
                     } else {
-                        AppController.launchOrFocusParallelAccount(String(result.accountId || ""))
+                        AppController.launchOrFocusParallelAccountWithSession(
+                            String(result.accountId || ""),
+                            String(result.sessionId || ""),
+                            String(result.region || ""),
+                            String(result.appId || "0"),
+                            String(result.gameTitle || ""),
+                            root.multiQueueAutoHold
+                        )
                     }
                 }
             } else if (requestId === root.consoleSurfaceRequestId) {
@@ -4362,6 +4458,7 @@ QtObject {
                 if (root.coreSessionRestoreId !== "")
                     root.pollStreamingSession()
                 root.resolveDirectLaunch()
+                root.resolvePendingAutoClaim()
                 root.showSavedAccountSelection()
             } else if (requestId === root.catalogRequestId) {
                 catalogOwner.acceptCatalog(result)
@@ -4476,6 +4573,18 @@ QtObject {
                 root.refreshSavedAccounts(true)
                 root.pinMessage = qsTr("")
                 root.settleRouteAfterAccountSwitch()
+                const switchedUid = String(root.authSession && root.authSession.user && root.authSession.user.userId || "")
+                const readyEntry = switchedUid !== "" ? root.multiQueueEntryFor(switchedUid) : null
+                if (readyEntry && readyEntry.status === "ready" && readyEntry.sessionId
+                        && !root.activeSession && root.sessionClaimRequestId === "") {
+                    root.acceptAutoClaim(
+                        String(readyEntry.sessionId),
+                        String(readyEntry.region || ""),
+                        String(readyEntry.gameId || "0"),
+                        String(readyEntry.gameTitle || ""),
+                        root.multiQueueAutoHold
+                    )
+                }
             } else if (requestId === root.accountRemoveRequestId) {
                 root.accountRemoveRequestId = ""
                 root.refreshSavedAccounts(true)
@@ -4599,6 +4708,7 @@ QtObject {
                 const recovering = root.sessionClaimIsRecovery
                 root.sessionClaimRequestId = ""
                 root.sessionClaimIsRecovery = false
+                root.sessionClaimIsAutoHold = false
                 if (recovering && root.sessionRecoveryPending
                         && (!root.activeSession || String(root.activeSession.sessionId) !== root.recoverySessionId)) return
                 root.sessionRecoveryPending = false
@@ -4892,13 +5002,20 @@ QtObject {
                 root.scheduleSessionRecovery(message)
             } else if (requestId === root.sessionClaimRequestId) {
                 const recovering = root.sessionClaimIsRecovery
+                const autoHold = root.sessionClaimIsAutoHold
                 root.sessionClaimRequestId = ""
                 root.sessionClaimIsRecovery = false
+                root.sessionClaimIsAutoHold = false
                 if (recovering) {
                     if (code === "session_not_found")
                         root.finishRemoteSession({source: "cloudmatch-http", httpStatus: 404, resumable: false})
                     else
                         root.scheduleSessionRecovery(message)
+                } else if (autoHold) {
+                    root.pendingAutoAntiAfkSessionId = ""
+                    root.streamState = "error"
+                    root.streamMessage = message
+                    root.lastError = message
                 } else
                     root.showConflictClaimFailure(code)
             } else if (requestId === root.streamCreateRequestId) {
@@ -4916,6 +5033,11 @@ QtObject {
                 root.showSessionStopFailure()
             } else if (requestId === root.multiQueueRequestId) {
                 root.multiQueueRequestId = ""
+                root.multiQueueError = message
+                root.accountMessage = message
+            } else if (requestId === root.multiQueueAdoptRequestId) {
+                root.multiQueueAdoptRequestId = ""
+                root.pendingAccountSwitch = null
                 root.multiQueueError = message
                 root.accountMessage = message
             } else if (requestId === root.multiQueueTakeRequestId) {
@@ -4963,9 +5085,32 @@ QtObject {
             } else if (name === "multiqueue.changed") {
                 root.multiQueueItems = payload.items || []
             } else if (name === "multiqueue.ready") {
+                const readyAccountId = String(payload.accountId || "")
+                const readySessionId = String(payload.sessionId || "")
+                const readyRegion = String(payload.region || "")
+                const readyAppId = String(payload.gameId || "0")
+                const readyTitle = String(payload.gameTitle || "")
+                const readyName = String(payload.displayName || readyAccountId)
                 root.accessibilityMessage = qsTr("%1 is ready to play (%2)!")
-                    .arg(String(payload.displayName || payload.accountId || ""))
-                    .arg(String(payload.gameTitle || ""))
+                    .arg(readyName)
+                    .arg(readyTitle)
+                if (root.multiQueueAutoHold && readySessionId !== ""
+                        && !root.multiQueueAutoClaimedSessions[readySessionId]) {
+                    const nextMap = Object.assign({}, root.multiQueueAutoClaimedSessions)
+                    nextMap[readySessionId] = true
+                    root.multiQueueAutoClaimedSessions = nextMap
+                    const sameActive = root.authSession && root.authSession.user
+                        && String(root.authSession.user.userId) === readyAccountId
+                    if (sameActive && !root.activeSession && root.sessionClaimRequestId === "") {
+                        root.acceptAutoClaim(readySessionId, readyRegion, readyAppId, readyTitle, true)
+                    } else {
+                        AppController.launchOrFocusParallelAccountWithSession(
+                            readyAccountId, readySessionId, readyRegion, readyAppId, readyTitle, true)
+                        root.accessibilityMessage = qsTr("Tự nhận phiên %1 (%2) ở cửa sổ song song + bật Anti-AFK!")
+                            .arg(readyName)
+                            .arg(readyTitle)
+                    }
+                }
             } else if (name === "account.push.changed")
                 root.acceptPushInvalidation(payload)
             else if (name === "streamer.changed")

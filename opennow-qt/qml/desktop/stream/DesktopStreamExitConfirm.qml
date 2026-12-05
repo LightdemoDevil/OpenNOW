@@ -9,6 +9,8 @@ FocusScope {
     property bool endingSessionOnQuit: false
     property string switchTargetName: ""
     readonly property bool switchingAccount: switchTargetName !== ""
+    readonly property bool canKeepQueue: root.switchingAccount && (AppController.route === "inserting"
+        || (ShellStore.activeSession && Number(ShellStore.activeSession.status || 0) < 2))
     readonly property color onDarkTitle: Theme.lightMode ? "#F6F3EE" : DesktopTokens.text
     readonly property color onDarkBody: Theme.lightMode ? "#C5CDD6" : DesktopTokens.textBody
     readonly property string sessionTitle: {
@@ -26,6 +28,8 @@ FocusScope {
 
     signal cancelRequested()
     signal confirmRequested()
+    signal keepQueueSwitchRequested()
+    signal parallelSwitchRequested()
 
     Shortcut {
         sequences: ["Return", "Enter"]
@@ -47,15 +51,18 @@ FocusScope {
         opacity: reveal.progress
         scale: reveal.zoom
         anchors.centerIn: parent
-        width: Math.min(520, root.width - 48)
-        height: 268
+        width: Math.min(560, root.width - 48)
+        height: Math.max(268, contentCol.implicitHeight + 56)
         radius: 28
         color: "#0E1018"
         border.width: 1
         border.color: DesktopTokens.seam
 
         Column {
-            anchors.fill: parent
+            id: contentCol
+            anchors.left: parent.left
+            anchors.right: parent.right
+            anchors.top: parent.top
             anchors.margins: 28
             spacing: 0
 
@@ -105,7 +112,61 @@ FocusScope {
                 lineHeight: 1.25
             }
 
-            Item { width: 1; height: 22 }
+            Item { width: 1; height: 18 }
+            Row {
+                visible: root.switchingAccount
+                anchors.right: parent.right
+                spacing: 10
+                bottomPadding: 10
+                AbstractButton {
+                    id: keepQueueButton
+                    objectName: "accountSwitchKeepQueue"
+                    visible: root.canKeepQueue
+                    height: 36
+                    width: keepQueueLabel.implicitWidth + 24
+                    focusPolicy: Qt.StrongFocus
+                    onClicked: root.keepQueueSwitchRequested()
+                    background: Rectangle {
+                        radius: 10
+                        color: keepQueueButton.hovered || keepQueueButton.activeFocus ? "#047857" : "#065F46"
+                        border.width: 1
+                        border.color: "#10B981"
+                    }
+                    contentItem: Text {
+                        id: keepQueueLabel
+                        anchors.centerIn: parent
+                        text: qsTr("Giữ hàng chờ & chuyển")
+                        color: "#FFFFFF"
+                        font.family: DesktopTokens.bodyFont
+                        font.pixelSize: 12
+                        font.weight: Font.ExtraBold
+                    }
+                }
+                AbstractButton {
+                    id: parallelSwitchButton
+                    objectName: "accountSwitchParallel"
+                    visible: root.switchingAccount
+                    height: 36
+                    width: parallelSwitchLabel.implicitWidth + 24
+                    focusPolicy: Qt.StrongFocus
+                    onClicked: root.parallelSwitchRequested()
+                    background: Rectangle {
+                        radius: 10
+                        color: parallelSwitchButton.hovered || parallelSwitchButton.activeFocus ? "#1E3A5F" : "#172554"
+                        border.width: 1
+                        border.color: "#38BDF8"
+                    }
+                    contentItem: Text {
+                        id: parallelSwitchLabel
+                        anchors.centerIn: parent
+                        text: qsTr("Mở song song (No-Kill)")
+                        color: "#FFFFFF"
+                        font.family: DesktopTokens.bodyFont
+                        font.pixelSize: 12
+                        font.weight: Font.ExtraBold
+                    }
+                }
+            }
             Row {
                 anchors.right: parent.right
                 spacing: 10
